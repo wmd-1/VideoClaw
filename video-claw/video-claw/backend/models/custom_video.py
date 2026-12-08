@@ -804,11 +804,24 @@ class CustomVideoClient:
     def _reference_hint(error_text: str) -> str:
         """服务端读不到引用资源时给可执行提示（跨机部署最常见的失败原因，不应让人猜）。"""
         lowered = (error_text or "").lower()
-        markers = ("does not exist", "not a file", "no such file", "cannot open", "failed to fetch", "download")
+        markers = (
+            "does not exist",
+            "not a file",
+            "no such file",
+            "cannot open",
+            "failed to fetch",
+            "download",
+            "name or service not known",
+            "connection refused",
+            "connection reset",
+            "timed out",
+            "urlopen error",
+        )
         if not any(marker in lowered for marker in markers):
             return ""
         return (
-            "；服务端无法读取引用的媒体资源（file:// 路径仅在同机或共享挂载下可用）。"
+            "；服务端无法读取引用的媒体资源（file:// 路径仅在同机或共享挂载下可用；"
+            "预签名 URL 的域名与端口也必须能被推理服务解析和访问）。"
             "跨机部署请配置 .env 的 VC_STORAGE__PUBLIC_ENDPOINT 为推理服务可访问的对象存储地址，"
             "使参考图以预签名 HTTP URL 供推理服务拉取"
         )

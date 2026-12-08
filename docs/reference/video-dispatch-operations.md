@@ -6,12 +6,26 @@
 >
 > 本文中的 SQL 是**手工运维 runbook，不是应用执行路径**。生产代码、后端启动和迁移都不会调用它；测试只执行独立的 SQL 副本，不会自动拿本文去操作数据库。生产代码不包含 `v_allow_unknown` 等脚本变量。
 
+## 0. 命令前置（复制执行前先看这里）
+
+本文所有 HTTP 命令都是可直接复制到终端执行的 `curl`。执行前先设置变量：
+
+```bash
+BASE=http://127.0.0.1:8500
+ADMIN=wmd
+```
+
+- `BASE`：后端地址，端口取仓库根 `.env` 的 `BACKEND_PORT`，本环境为 `8500`。
+- `ADMIN`：管理员登录名，取 `.env` 的 `VC_USERS__ADMIN_LOGINS`，本环境为 `wmd,wumengduo,local`。**所有接口都必须带 `-H "X-User-Login-Name: $ADMIN"`**，否则返回 `401 {"detail":"身份格式非法"}`。
+- 下文 `从 diagnostics 复制` 表示先执行诊断接口，再把返回里的 `attempt_id` 填进该位置；`<job_id>` / `<profile_id>` / `<instance_id>` 同理，需替换为实际值。
+- `GET` 类只读命令不会改数据；`POST` 类写命令执行前请确认远端终态。
+
 ## 1. 诊断接口
 
 ### 查看活动槽、隔离槽和在途数量
 
-```http
-GET /api/video/resources/diagnostics
+```bash
+curl -sS -H "X-User-Login-Name: $ADMIN" "$BASE/api/video/resources/diagnostics"
 ```
 
 管理员权限。返回：
@@ -46,8 +60,8 @@ GET /api/video/resources/diagnostics
 
 ### 查看池状态
 
-```http
-GET /api/video/profiles
+```bash
+curl -sS -H "X-User-Login-Name: $ADMIN" "$BASE/api/video/profiles"
 ```
 
 重点字段：
@@ -120,9 +134,9 @@ SELECT a.attempt_id,
 
 ```bash
 curl -sS -X POST \
-  'http://127.0.0.1:8500/api/video/resources/quarantine/release-safe' \
+  "$BASE/api/video/resources/quarantine/release-safe" \
   -H 'Content-Type: application/json' \
-  -H 'X-User-Login-Name: <管理员登录名>' \
+  -H "X-User-Login-Name: $ADMIN" \
   -d '{"confirmed":true,"reason":"确认 Pika 端没有对应任务"}'
 ```
 
@@ -134,9 +148,9 @@ curl -sS -X POST \
 
 ```bash
 curl -sS -X POST \
-  'http://127.0.0.1:8500/api/video/resources/quarantine/release' \
+  "$BASE/api/video/resources/quarantine/release" \
   -H 'Content-Type: application/json' \
-  -H 'X-User-Login-Name: <管理员登录名>' \
+  -H "X-User-Login-Name: $ADMIN" \
   -d '{
     "resource_key":"pika-h3-flex-sgalng-dev-1127-01",
     "reason":"已核对 Pika 无对应任务",
@@ -151,9 +165,9 @@ curl -sS -X POST \
 
 ```bash
 curl -sS -X POST \
-  'http://127.0.0.1:8500/api/video/resources/quarantine/release' \
+  "$BASE/api/video/resources/quarantine/release" \
   -H 'Content-Type: application/json' \
-  -H 'X-User-Login-Name: <管理员登录名>' \
+  -H "X-User-Login-Name: $ADMIN" \
   -d '{
     "resource_key":"pika-h3-flex-sgalng-dev-1127-01",
     "reason":"确认尚未发送",
@@ -170,9 +184,9 @@ curl -sS -X POST \
 
 ```bash
 curl -sS -X POST \
-  'http://127.0.0.1:8500/api/video/resources/quarantine/release' \
+  "$BASE/api/video/resources/quarantine/release" \
   -H 'Content-Type: application/json' \
-  -H 'X-User-Login-Name: <管理员登录名>' \
+  -H "X-User-Login-Name: $ADMIN" \
   -d '{
     "resource_key":"pika-h3-flex-sgalng-dev-1127-01",
     "reason":"远端已终结，槽只剩隔离标记",
@@ -189,8 +203,8 @@ curl -sS -X POST \
 
 ```bash
 curl -sS -X POST \
-  'http://127.0.0.1:8500/api/video/jobs/<job_id>/cancel' \
-  -H 'X-User-Login-Name: <管理员登录名>'
+  "$BASE/api/video/jobs/<job_id>/cancel" \
+  -H "X-User-Login-Name: $ADMIN"
 ```
 
 取消接口允许作业 owner 或管理员调用。当前路由不消费 `reason` body；需要审计原因时，请在工单/操作记录中留存。取消是尽力请求远端，槽位只在确认远端终结或管理员核对后才释放。
@@ -444,8 +458,8 @@ SELECT key, value
 
 ```bash
 curl -sS -X POST \
-  'http://127.0.0.1:8500/api/video/dispatch/stop' \
-  -H 'X-User-Login-Name: <管理员登录名>'
+  "$BASE/api/video/dispatch/stop" \
+  -H "X-User-Login-Name: $ADMIN"
 ```
 
 2. 备份数据库（示例）：
@@ -505,8 +519,8 @@ COMMIT;
 docker compose restart backend
 
 curl -sS -X POST \
-  'http://127.0.0.1:8500/api/video/dispatch/resume' \
-  -H 'X-User-Login-Name: <管理员登录名>'
+  "$BASE/api/video/dispatch/resume" \
+  -H "X-User-Login-Name: $ADMIN"
 ```
 
 如果之前排空过池或实例，还需要调用 `undrain`。随后重新加载 `video_profiles.yaml`，确认 `GET /api/video/resources/diagnostics` 的 `inflight=0`，且 `GET /api/video/profiles` 返回 200。

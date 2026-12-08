@@ -53,13 +53,36 @@ class MinioStorage(ObjectStorage):
         # SigV4 includes Host; browser media is streamed by the backend, but inference
         # presigning must use the address reachable by the inference service.
         public_endpoint, public_secure = _split_endpoint(public_endpoint or endpoint, internal_secure)
-        self._public_client = (
-            self._client
-            if public_endpoint == internal_endpoint and public_secure == internal_secure
-            else Minio(
-                public_endpoint, access_key=access_key, secret_key=secret_key, secure=public_secure
-            )
+        self._public_endpoint = public_endpoint
+        self._public_secure = public_secure
+        self._access_key = access_key
+        self._secret_key = secret_key
+        self._public_client = self._client
+        self._public_ready = (
+            public_endpoint == internal_endpoint and public_secure == internal_secure
         )
+
+    def _ensure_public_client(self) -> None:
+        """按内部端查到的 region 初始化公共端客户端。
+
+        minio-py 的 presigned_get_object 会先查 bucket location；公共端地址通常只有
+        推理服务可达（后端容器回连宿主 LAN IP 常被防火墙拦住），这次探测不能打到公共端。
+        """
+        if self._public_ready:
+            return
+        region = ""
+        try:
+            region = self._client.get_bucket_location(self.bucket) or ""
+        except Exception:  # noqa: BLE001 - 查询失败时按 MinIO 默认 region 签名，预签名本身不需要网络
+            region = ""
+        self._public_client = Minio(
+            self._public_endpoint,
+            access_key=self._access_key,
+            secret_key=self._secret_key,
+            secure=self._public_secure,
+            region=region or "us-east-1",
+        )
+        self._public_ready = True
 
     def ensure_bucket(self) -> None:
         for bucket in (self.bucket, self.saved_bucket):
@@ -141,6 +164,7 @@ class MinioStorage(ObjectStorage):
             mode = disposition or "inline"
             value = f'{mode}; filename="{filename}"' if filename else mode
             headers["response-content-disposition"] = value
+        self._ensure_public_client()
         return self._public_client.presigned_get_object(
             bucket or self.bucket,
             object_key,
