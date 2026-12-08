@@ -72,7 +72,6 @@ type RunningTaskItem = {
 };
 
 const COMPLETED_TASK_DISMISS_KEY = 'video-claw.dismissed-completed-tasks';
-const SIDEBAR_OPEN_KEY = 'video-claw.sidebar-open';
 
 function projectTaskFromSession(session: SessionSummary, enabledStages: string[]): RunningTaskItem | null {
   const allowed = new Set(enabledStages);
@@ -182,16 +181,6 @@ function loadDismissedCompletedTasks(): Set<string> {
 function saveDismissedCompletedTasks(ids: Set<string>) {
   if (typeof window === 'undefined') return;
   window.localStorage.setItem(COMPLETED_TASK_DISMISS_KEY, JSON.stringify(Array.from(ids)));
-}
-
-function loadSidebarOpen(): boolean {
-  if (typeof window === 'undefined') return false;
-  return window.localStorage.getItem(SIDEBAR_OPEN_KEY) === 'true';
-}
-
-function saveSidebarOpen(open: boolean) {
-  if (typeof window === 'undefined') return;
-  window.localStorage.setItem(SIDEBAR_OPEN_KEY, open ? 'true' : 'false');
 }
 
 function TaskPanel({
@@ -340,7 +329,8 @@ function SidebarTaskPanels({ currentPath }: { currentPath: string }) {
 export default function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
-  const [open, setOpen] = useState(false);
+  // 每次进入页面（登录/刷新）默认展开侧栏；当前会话内仍可手动收起
+  const [open, setOpen] = useState(true);
   const [settingsMenuOpen, setSettingsMenuOpen] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
   const [unavailableFeature, setUnavailableFeature] = useState('');
@@ -356,15 +346,8 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   });
   const withUser = (href: string) => withPreservedUser(href, externalSearch);
 
-  useEffect(() => {
-    // 延后到微任务执行：effect 体内同步 setState 会触发级联渲染（react-hooks/set-state-in-effect）
-    const stored = loadSidebarOpen();
-    queueMicrotask(() => setOpen(stored));
-  }, []);
-
   const setSidebarOpen = (nextOpen: boolean) => {
     setOpen(nextOpen);
-    saveSidebarOpen(nextOpen);
   };
 
   const handleClearCache = async () => {
