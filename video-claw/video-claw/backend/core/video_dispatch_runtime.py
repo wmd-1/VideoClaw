@@ -25,7 +25,9 @@ class DispatchRuntime:
     ) -> None:
         self.service = service
         self.transport_factory = transport_factory
-        self.generation = VideoGenerationService(service)
+        self.generation = VideoGenerationService(
+            service, transport_factory=transport_factory
+        )
         self.interval = max(0.02, float(interval))
         self._on_stop = on_stop
         self._stop = threading.Event()

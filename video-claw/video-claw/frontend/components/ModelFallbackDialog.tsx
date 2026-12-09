@@ -91,6 +91,21 @@ const ERROR_CODE_COPY: Record<string, FallbackCopy> = {
     title: '视频资源排队超时',
     body: '可稍后重试，或切换到手动指定模型；已完成的片段不会重做。',
   },
+  queue_full: {
+    ...POOL_COPY,
+    title: '视频资源排队已满',
+    body: '当前排队作业较多，可稍后重试，或切换到手动指定模型；已完成的片段不会重做。',
+  },
+  pool_draining: {
+    ...POOL_COPY,
+    title: '视频资源池正在排空',
+    body: '管理员正在维护资源池，请稍后重试，或切换到手动指定模型；已完成的片段不会重做。',
+  },
+  pool_configuration_error: {
+    ...POOL_COPY,
+    title: '视频资源池配置异常',
+    body: '资源池配置暂不可用，请联系管理员；已完成的片段不会重做。',
+  },
   pool_unavailable: POOL_COPY,
 };
 

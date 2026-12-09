@@ -48,6 +48,44 @@ def test_stop_covers_every_running_stage():
     assert state.stage_progress["prompt_rewrite"]["message"] == "已停止"
 
 
+@pytest.mark.parametrize(
+    "selected,expected_status,expected_message",
+    [
+        ("https://example.invalid/char_a.png", "completed", "已完成"),
+        (None, "waiting", "等待确认"),
+    ],
+)
+def test_stopped_character_stage_progress_follows_user_write(
+    selected, expected_status, expected_message
+):
+    sid = f"{SID}_{expected_status}"
+    workflow_engine.create_session(sid, {"idea": "x"}, owner=OWNER)
+
+    def seed(after):
+        after.current_stage = WorkflowStage.CHARACTER_DESIGN
+        after.status["character_design"] = "running"
+        after.stage_progress["character_design"] = {
+            "step": "生成中",
+            "message": "生成中",
+            "percent": 60,
+        }
+        after.artifacts["character_design"] = {
+            "characters": [{"id": "char_a", "selected": selected}],
+            "settings": [{"id": "set_a", "selected": selected}],
+        }
+
+    workflow_engine._mutate(sid, seed)
+    workflow_engine.stop_session(sid)
+    # 停止后上传/保存会经 _recalculate_all_statuses 归一；进度文案必须同步离开“已取消”。
+    workflow_engine._mutate(sid, lambda after: workflow_engine._recalculate_all_statuses(after))
+
+    state = workflow_engine.get_state(sid)
+    assert state.status["character_design"] == expected_status
+    assert state.stage_progress["character_design"]["message"] == expected_message
+    if expected_status == "completed":
+        assert state.stage_progress["character_design"]["percent"] == 100
+
+
 def test_repeated_stop_is_idempotent():
     _new_session()
     _set_status(SID, prompt_rewrite="running")
@@ -173,6 +211,8 @@ def test_finish_after_post_stop_write_does_not_restore_stopped():
         )
 
         assert state.status["prompt_rewrite"] != "stopped"
+        # 重新执行完成后，进度文案同步为最终态，不保留“已取消/已停止”。
+        assert state.stage_progress["prompt_rewrite"]["message"] in ("已完成", "等待确认")
     finally:
         workflow_engine._active_sessions.discard(SID)
         workflow_engine._unregister_run(run)
@@ -428,3 +468,44 @@ def test_rejected_start_does_not_leak_active_run(monkeypatch):
     finally:
         workflow_engine._active_sessions.discard(SID)
         workflow_engine._unregister_run(blocker)
+
+
+def test_stop_schedules_dispatch_cancel_without_waiting(monkeypatch):
+    import threading
+    import time
+
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+    persisted = []
+
+    class Service:
+        def request_cancel_source(self, *args):
+            persisted.append(args)
+            return 1
+
+        def cancel_source(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            started.set()
+            release.wait(2)
+
+    class Runtime:
+        service = Service()
+        transport_factory = object()
+
+    monkeypatch.setattr(
+        "core.video_dispatch_runtime.get_dispatch_runtime", lambda: Runtime()
+    )
+    _new_session()
+    _set_status(SID, prompt_rewrite="running")
+
+    begin = time.monotonic()
+    workflow_engine.stop_session(SID)
+    elapsed = time.monotonic() - begin
+    try:
+        assert elapsed < 0.5  # 不等待远端取消
+        assert persisted == [("workflow", SID)]  # 取消意图先同步落库
+        assert started.wait(1)
+        assert calls and calls[0][0][:2] == ("workflow", SID)
+    finally:
+        release.set()

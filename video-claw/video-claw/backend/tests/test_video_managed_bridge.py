@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from config import settings
+from config import Config, settings
 from core.identity import owner_key
 from core.video_dispatch_runtime import set_dispatch_runtime
 from core.video_managed_bridge import ManagedBridgeError, managed_video_sync
@@ -15,6 +15,7 @@ class FakeGeneration:
     def __init__(self, tmp_path):
         self.tmp_path = tmp_path
         self.submitted = None
+        self.wait_timeout = None
 
     def submit(self, **kwargs):
         self.submitted = kwargs
@@ -22,6 +23,7 @@ class FakeGeneration:
         return SimpleNamespace(job_ids={item.item_id: "job-bridge"})
 
     def wait(self, handle, timeout=None):
+        self.wait_timeout = timeout
         item_id = next(iter(handle.job_ids))
         return {
             item_id: {
@@ -85,6 +87,10 @@ def test_managed_bridge_enqueues_and_returns_output(tmp_path, monkeypatch):
     assert submitted["owner_login"] == "alice"
     assert submitted["dispatch_mode"] == "manual"
     assert submitted["queue_timeout_seconds"] == 60
+    # 等待预算覆盖排队 + 生成 + 600s，排队接近 queue_timeout 才派发也不会被提前取消。
+    assert fake_generation.wait_timeout == (
+        60 + float(getattr(Config, "TIMEOUT_VIDEO", 10800) or 10800) + 600.0
+    )
 
 
 def test_managed_bridge_requires_runtime(tmp_path):

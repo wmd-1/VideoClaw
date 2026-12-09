@@ -1,9 +1,23 @@
 """Read-only analytics queries over existing dispatch and business tables."""
 from __future__ import annotations
 
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterable, List
 
 from db.database import transaction
+
+
+_RUNNING_COUNT_FIELDS = (
+    "total_segments",
+    "completed_segments",
+    "running_segments",
+    "queued_segments",
+    "failed_segments",
+    "cancelled_segments",
+    "stalled_segments",
+    "quarantined_segments",
+    "postprocess_segments",
+    "orphaned_segments",
+)
 
 
 class AnalyticsRepo:
@@ -94,60 +108,121 @@ class AnalyticsRepo:
             "by_profile": by_profile,
         }
 
-    def running_summary(self) -> Dict[str, Any]:
-        """统计当前正在运行的用户生成状态：用户名、总任务数、总生成段数、已完成总段数等。"""
+    def running_summary(self, *, waiting_job_ids: Iterable[str] = ()) -> Dict[str, Any]:
+        """统计当前运行状态：按会话批次区分 running 与 orphaned，并返回独立标记。
+
+        running/orphaned 以调用方传入的等待方注册表为准：仍有 wait 持有的已派发
+        未终态作业计入 running；没有等待方的计入 orphaned，不冒充运行中。
+        quarantined/stalled/postprocess/cancelled 是独立标记，可与前两者并存。
+        """
+        waiting = sorted({str(job_id) for job_id in waiting_job_ids})
         with transaction() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
                     SELECT
-                        owner,
-                        COALESCE(MAX(owner_login), owner) AS username,
-                        COUNT(*)                          AS total_tasks,
-                        SUM(seg_total)                    AS total_segments,
-                        SUM(seg_done)                     AS completed_segments,
-                        SUM(seg_running)                  AS running_segments,
-                        SUM(seg_queued)                   AS queued_segments,
-                        SUM(seg_failed)                   AS failed_segments
-                    FROM (
-                        SELECT
-                            owner,
-                            MAX(NULLIF(snapshot_json->>'owner_login', '')) AS owner_login,
-                            COUNT(*)                                       AS seg_total,
-                            COUNT(*) FILTER (WHERE state = 'succeeded')    AS seg_done,
-                            COUNT(*) FILTER (
-                                WHERE state NOT IN ('queued', 'succeeded', 'failed', 'cancelled')
-                            )                                              AS seg_running,
-                            COUNT(*) FILTER (WHERE state = 'queued')       AS seg_queued,
-                            COUNT(*) FILTER (WHERE state = 'failed')       AS seg_failed
-                        FROM video_dispatch_jobs
-                        WHERE source_kind <> 'qualification'
-                        GROUP BY owner, COALESCE(NULLIF(execution_id, ''), batch_id)
-                        HAVING COUNT(*) FILTER (
-                                   WHERE state NOT IN ('queued', 'succeeded', 'failed', 'cancelled')
-                               ) > 0
-                            OR (
-                                   COUNT(*) FILTER (WHERE state = 'succeeded') > 0
-                               AND COUNT(*) FILTER (WHERE state = 'queued') > 0
-                               )
-                    ) t
-                    GROUP BY owner
+                        j.owner,
+                        COALESCE(MAX(NULLIF(j.snapshot_json->>'owner_login', '')), j.owner) AS username,
+                        j.source_kind,
+                        COALESCE(j.source_id, '') AS source_id,
+                        COALESCE(NULLIF(j.execution_id, ''), j.batch_id) AS task_id,
+                        COUNT(*) AS total_segments,
+                        COUNT(*) FILTER (WHERE j.state = 'succeeded') AS completed_segments,
+                        COUNT(*) FILTER (
+                            WHERE j.state NOT IN ('queued', 'succeeded', 'failed', 'cancelled')
+                              AND j.job_id = ANY(%s)
+                        ) AS running_segments,
+                        COUNT(*) FILTER (
+                            WHERE j.state NOT IN ('queued', 'succeeded', 'failed', 'cancelled')
+                              AND NOT (j.job_id = ANY(%s))
+                        ) AS orphaned_segments,
+                        COUNT(*) FILTER (WHERE j.state = 'queued') AS queued_segments,
+                        COUNT(*) FILTER (WHERE j.state = 'failed') AS failed_segments,
+                        COUNT(*) FILTER (WHERE j.state = 'cancelled') AS cancelled_segments,
+                        COUNT(*) FILTER (WHERE j.state IN ('unknown', 'reconciling')) AS stalled_segments,
+                        COUNT(*) FILTER (WHERE q.job_id IS NOT NULL) AS quarantined_segments,
+                        COUNT(*) FILTER (
+                            WHERE j.state = 'downloading'
+                               OR COALESCE(a.postprocess_state, '') IN ('download_pending', 'publish_pending')
+                        ) AS postprocess_segments
+                    FROM video_dispatch_jobs j
+                    LEFT JOIN LATERAL (
+                        SELECT postprocess_state
+                          FROM video_dispatch_attempts
+                         WHERE job_id = j.job_id
+                         ORDER BY attempt_no DESC
+                         LIMIT 1
+                    ) a ON TRUE
+                    LEFT JOIN LATERAL (
+                        SELECT qa.job_id
+                          FROM video_dispatch_attempts qa
+                          JOIN video_resource_slots s ON s.active_attempt_id = qa.attempt_id
+                         WHERE qa.job_id = j.job_id
+                           AND s.quarantine_reason IS NOT NULL
+                         LIMIT 1
+                    ) q ON TRUE
+                    WHERE j.source_kind <> 'qualification'
+                    GROUP BY j.owner, j.source_kind, COALESCE(j.source_id, ''),
+                             COALESCE(NULLIF(j.execution_id, ''), j.batch_id)
+                    HAVING COUNT(*) FILTER (
+                               WHERE j.state NOT IN ('queued', 'succeeded', 'failed', 'cancelled')
+                           ) > 0
+                        OR (
+                               COUNT(*) FILTER (WHERE j.state = 'succeeded') > 0
+                           AND COUNT(*) FILTER (WHERE j.state = 'queued') > 0
+                           )
                     ORDER BY running_segments DESC, total_segments DESC, username ASC
-                    """
+                    """,
+                    (waiting, waiting),
                 )
-                users: List[Dict[str, Any]] = [
-                    {
-                        "username": str(row["username"]),
-                        "total_tasks": int(row["total_tasks"] or 0),
-                        "total_segments": int(row["total_segments"] or 0),
-                        "completed_segments": int(row["completed_segments"] or 0),
-                        "running_segments": int(row["running_segments"] or 0),
-                        "queued_segments": int(row["queued_segments"] or 0),
-                        "failed_segments": int(row["failed_segments"] or 0),
-                    }
-                    for row in cur.fetchall()
-                ]
+                rows = list(cur.fetchall())
+
+        users: Dict[str, Dict[str, Any]] = {}
+        batches: List[Dict[str, Any]] = []
+        for row in rows:
+            owner = str(row["owner"])
+            username = str(row["username"] or owner)
+            counts = {field: int(row[field] or 0) for field in _RUNNING_COUNT_FIELDS}
+            batches.append(
+                {
+                    "owner": owner,
+                    "username": username,
+                    "source_kind": str(row["source_kind"] or ""),
+                    "source_id": str(row["source_id"] or ""),
+                    "task_id": str(row["task_id"] or ""),
+                    **counts,
+                }
+            )
+            user = users.get(owner)
+            if user is None:
+                user = {
+                    "owner": owner,
+                    "username": username,
+                    "total_tasks": 0,
+                    **{field: 0 for field in _RUNNING_COUNT_FIELDS},
+                }
+                users[owner] = user
+            elif user["username"] == owner and username != owner:
+                user["username"] = username
+            user["total_tasks"] += 1
+            for field, value in counts.items():
+                user[field] += value
+
+        user_rows = sorted(
+            users.values(),
+            key=lambda item: (-item["running_segments"], -item["total_segments"], item["username"]),
+        )
+        batches.sort(
+            key=lambda item: (
+                -item["running_segments"],
+                -item["total_segments"],
+                item["username"],
+                item["source_id"],
+                item["task_id"],
+            )
+        )
         return {
-            "running_users": len(users),
-            "users": users,
+            "running_users": sum(1 for item in user_rows if item["running_segments"] > 0),
+            "users": user_rows,
+            "batches": batches,
         }

@@ -638,7 +638,7 @@ function ClipRow({
 }
 
 /* ─── 主组件 ─── */
-export default function VideoStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, onUpdateArtifact, onArtifactMutated, onSaveSelections, showConfirm, isRunning, referenceArtifact, hasPendingItems, hasNextStageStarted, scriptArtifact, flaggedItems, onNavigateStage, artifacts, videoGenerationMode, stagesReady = true }: StageViewProps) {
+export default function VideoStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, onUpdateArtifact, onArtifactMutated, onSaveSelections, showConfirm, isRunning, referenceArtifact, hasPendingItems, hasNextStageStarted, scriptArtifact, flaggedItems, dispatchNotice, onNavigateStage, artifacts, videoGenerationMode, stagesReady = true }: StageViewProps) {
   const artifact = (state.artifact ?? {}) as VideoStageArtifact;
   // 提取剧集标题映射
   const episodeTitleMap = React.useMemo(() => {
@@ -922,6 +922,12 @@ export default function VideoStage({ state, sessionId, onConfirm, onIntervene, o
         <p className="text-sm text-gray-500 mb-4">
           将场景参考图转化为视频片段，支持逐项重新生成
         </p>
+
+        {dispatchNotice && (
+          <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-700">
+            {dispatchNotice}
+          </div>
+        )}
 
         {/* 运行中 */}
         {state.status === 'running' && (

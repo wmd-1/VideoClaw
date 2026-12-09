@@ -530,6 +530,73 @@ def test_admin_can_release_quarantined_slot(client):
     assert released.json()["released"] is True
     assert "gpu-quarantine" not in repo.quarantined_resource_keys()
 
+def test_diagnostics_exposes_attempt_level_poll_unknown_and_source_id(client):
+    repo = VideoDispatchRepo()
+    suffix = uuid.uuid4().hex[:8]
+    login = f"diag-{suffix}"
+    owner = make_owner_key(login)
+    session_id = f"session-diag-{suffix}"
+    resource_key = f"gpu-diag-{suffix}"
+    try:
+        job = repo.enqueue_batch(
+            owner=owner,
+            batch_id=f"b-diag-{suffix}",
+            jobs=[
+                {
+                    "request_key": f"rk-diag-{suffix}",
+                    "item_id": "seg-1",
+                    "source_kind": "workflow",
+                    "source_id": session_id,
+                    "execution_id": f"exec-diag-{suffix}",
+                    "dispatch_mode": "auto",
+                    "profile_id": "pool-a",
+                    "snapshot_json": {"owner_login": login},
+                }
+            ],
+        ).jobs[0]
+        attempt = repo.reserve(
+            job_id=job["job_id"], resource_key=resource_key, instance_id="i-diag"
+        )
+        repo.mark_attempt_unknown(
+            attempt_id=attempt["attempt_id"],
+            reason="poll_unknown",
+            error={"reason": "poll_unknown"},
+        )
+        repo.set_job_state(
+            job_id=job["job_id"], state="unknown", expected_states=("reserved",)
+        )
+        assert repo.quarantine_slot(
+            resource_key=resource_key,
+            reason="submission_unknown",
+            only_with_attempt=True,
+        )
+
+        diagnostics = client.get(
+            "/api/video/resources/diagnostics",
+            headers={"X-User-Login-Name": "admin"},
+        )
+        assert diagnostics.status_code == 200, diagnostics.text
+        item = next(
+            row
+            for row in diagnostics.json()["quarantined"]
+            if row["resource_key"] == resource_key
+        )
+        assert item["source_kind"] == "workflow"
+        assert item["source_id"] == session_id
+        assert item["error_detail"]["reason"] == "poll_unknown"
+        assert item["submission_state"] == "unknown"
+        assert item["age_ms"] is not None and item["age_ms"] >= 0
+    finally:
+        with database.get_pool().connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "DELETE FROM video_resource_slots WHERE resource_key = %s",
+                        (resource_key,),
+                    )
+                    cur.execute("DELETE FROM video_dispatch_jobs WHERE owner = %s", (owner,))
+
+
 def test_release_unbound_quarantine_ignores_expected_submission_state(client):
     repo = VideoDispatchRepo()
     repo.save_qualification(

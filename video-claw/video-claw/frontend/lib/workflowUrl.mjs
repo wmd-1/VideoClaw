@@ -14,6 +14,11 @@ export function buildWorkflowUrl(currentSearch, sessionId, stage) {
   return query ? `/?${query}` : '/';
 }
 
+/** 阶段执行的流式接口路径（prompt_rewrite 等阶段共用）。 */
+export function buildStageExecutePath(sessionId, stage) {
+  return `/api/project/${encodeURIComponent(sessionId)}/execute/${encodeURIComponent(stage)}`;
+}
+
 /** 跳转到其他页面时保留引导写入的 User 参数（不携带 session/stage）。 */
 export function withPreservedUser(href, currentSearch) {
   const [path, query = ''] = String(href || '').split('?');

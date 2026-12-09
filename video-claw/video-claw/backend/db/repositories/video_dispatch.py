@@ -108,6 +108,20 @@ class VideoDispatchRepo:
                     to_insert.append(item)
 
                 if to_insert:
+                    # 同一 owner+session+segment 只允许一个 queued/inflight 作业；
+                    # 已成功/失败/取消的版本不阻断“重新生成”，保留多版本。
+                    for item in to_insert:
+                        cur.execute(
+                            "SELECT job_id FROM video_dispatch_jobs "
+                            "WHERE owner = %s AND source_id = %s AND item_id = %s "
+                            "AND state NOT IN ('succeeded', 'failed', 'cancelled') "
+                            "LIMIT 1",
+                            (owner, item["source_id"], item["item_id"]),
+                        )
+                        if cur.fetchone() is not None:
+                            raise DispatchConflict(
+                                "同一会话片段已有在途作业，拒绝重复提交"
+                            )
                     cur.execute(
                         "SELECT COUNT(*) AS count FROM video_dispatch_jobs WHERE state = 'queued'"
                     )
@@ -452,8 +466,9 @@ class VideoDispatchRepo:
                     """
                     SELECT s.resource_key, s.active_attempt_id, s.quarantine_reason,
                            a.job_id, a.instance_id, a.submission_state, a.remote_job_id,
-                           a.started_at, j.owner, j.profile_id, j.state AS job_state,
-                           j.error_json
+                           a.started_at, a.error_json AS attempt_error_json,
+                           j.owner, j.profile_id, j.state AS job_state,
+                           j.source_kind, j.source_id, j.error_json
                       FROM video_resource_slots s
                       LEFT JOIN video_dispatch_attempts a
                         ON a.attempt_id = s.active_attempt_id
@@ -472,7 +487,8 @@ class VideoDispatchRepo:
                     SELECT s.resource_key, s.quarantine_reason, s.active_attempt_id,
                            a.job_id, a.instance_id, a.submission_state, a.remote_job_id,
                            a.started_at, a.error_json AS attempt_error_json,
-                           j.owner, j.profile_id, j.state AS job_state, j.error_json
+                           j.owner, j.profile_id, j.state AS job_state,
+                           j.source_kind, j.source_id, j.error_json
                       FROM video_resource_slots s
                       LEFT JOIN video_dispatch_attempts a
                         ON a.attempt_id = s.active_attempt_id
@@ -976,6 +992,22 @@ class VideoDispatchRepo:
                     for row in cur.fetchall()
                 }
 
+    def owner_inflight_counts(self) -> Dict[str, int]:
+        """按 owner 统计健康在途槽（隔离槽不计入公平分母）。"""
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT j.owner, COUNT(*) AS count
+                      FROM video_resource_slots s
+                      JOIN video_dispatch_attempts a ON s.active_attempt_id = a.attempt_id
+                      JOIN video_dispatch_jobs j ON j.job_id = a.job_id
+                     WHERE s.quarantine_reason IS NULL
+                     GROUP BY j.owner
+                    """
+                )
+                return {str(row["owner"]): int(row["count"]) for row in cur.fetchall()}
+
     def job_counts_by_profile(self) -> Dict[str, Dict[str, int]]:
         with transaction() as conn:
             with conn.cursor() as cur:
@@ -1237,6 +1269,18 @@ class VideoDispatchRepo:
                     (job_id,),
                 )
                 return cur.rowcount > 0
+
+    def mark_source_cancel_requested(self, source_kind: str, source_id: str) -> int:
+        """停止会话先同步落库取消意图；远端取消由后台线程继续发送。"""
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE video_dispatch_jobs SET cancel_requested = TRUE "
+                    "WHERE source_kind = %s AND source_id = %s "
+                    "AND state NOT IN ('succeeded', 'failed', 'cancelled')",
+                    (str(source_kind), str(source_id)),
+                )
+                return cur.rowcount
 
     def quarantine_slot(
         self,

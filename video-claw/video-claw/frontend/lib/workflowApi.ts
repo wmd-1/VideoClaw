@@ -2,6 +2,7 @@
  * 工作流 API 客户端
  */
 import { apiFetch } from "@/lib/identityGuard";
+import { buildStageExecutePath } from "@/lib/workflowUrl.mjs";
 
 /**
  * 流式接口（SSE / 长请求）的基址。
@@ -669,7 +670,7 @@ export async function executeStage(
   inputData: Record<string, unknown> = {},
   signal?: AbortSignal,
 ): Promise<Response> {
-  const resp = await fetchStreamRequest(`${STREAM_API_BASE}/api/project/${sessionId}/execute/${stage}`, {
+  const resp = await fetchStreamRequest(`${STREAM_API_BASE}${buildStageExecutePath(sessionId, stage)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(inputData),

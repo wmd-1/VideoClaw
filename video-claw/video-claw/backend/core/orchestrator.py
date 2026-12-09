@@ -2281,6 +2281,41 @@ class WorkflowEngine:
             self._clear_overlay(session_id, stage_value)
         with self._state_lock:
             self._errors.pop(session_id, None)
+        # 停止必须不等待远端：把该会话未终态 dispatch 作业的取消放到后台，
+        # 且只按 source_id 取消，不影响其他会话。
+        try:
+            from core.video_dispatch_runtime import get_dispatch_runtime
+
+            runtime = get_dispatch_runtime()
+            if runtime is not None:
+                # 先同步落库取消意图：daemon 线程可能在调用前因进程退出而丢失，
+                # 但 cancel_requested 必须能在账本上看到，阻止迟到结果晋升。
+                try:
+                    runtime.service.request_cancel_source("workflow", session_id)
+                except Exception:  # noqa: BLE001 - 停止不能被账本短暂故障阻断
+                    logger.warning(
+                        "stop dispatch cancel persist failed: %s", session_id, exc_info=True
+                    )
+
+                def _cancel_dispatch() -> None:
+                    try:
+                        runtime.service.cancel_source(
+                            "workflow",
+                            session_id,
+                            transport_factory=runtime.transport_factory,
+                        )
+                    except Exception:  # noqa: BLE001 - 停止不能被远端拖住
+                        logger.warning(
+                            "stop dispatch cancel failed: %s", session_id, exc_info=True
+                        )
+
+                threading.Thread(
+                    target=_cancel_dispatch,
+                    name=f"stop-dispatch-{session_id}",
+                    daemon=True,
+                ).start()
+        except Exception:  # noqa: BLE001 - 取消编排失败不阻断停止
+            logger.warning("stop dispatch scheduling failed: %s", session_id, exc_info=True)
         logger.info(f"Session {session_id} stop signal sent")
 
     def reset_stop_event(self, session_id: str):
@@ -2622,6 +2657,19 @@ class WorkflowEngine:
             else:
                 # 已经有数据且没有 pending 项，标记为完成
                 state.status[s_val] = "completed"
+            if current_s_status == "stopped" and state.status[s_val] in ("completed", "waiting"):
+                # 停止不是粘滞状态：上传/保存重新归一后，进度文案必须同步离开“已取消/已停止”。
+                message = "等待确认" if state.status[s_val] == "waiting" else "已完成"
+                progress = state.stage_progress.get(s_val)
+                progress = dict(progress) if isinstance(progress, dict) else {}
+                progress.update({
+                    "phase": s_val,
+                    "step": message,
+                    "message": message,
+                    "percent": 100 if state.status[s_val] == "completed" else progress.get("percent", 0),
+                    "updated_at": time.time(),
+                })
+                state.stage_progress[s_val] = progress
 
     @staticmethod
     def _preserve_item_error_fields(previous_artifact: Dict[str, Any], payload: Dict[str, Any], stage: WorkflowStage) -> None:

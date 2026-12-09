@@ -523,7 +523,9 @@ async def get_video_resource_diagnostics(
                 "owner": row.get("owner"),
                 "profile_id": row.get("profile_id"),
                 "job_state": row.get("job_state"),
-                "error_detail": row.get("error_json"),
+                "source_kind": row.get("source_kind"),
+                "source_id": row.get("source_id"),
+                "error_detail": row.get("attempt_error_json") or row.get("error_json"),
                 "age_ms": max(0, now_ms - int(started_at)) if started_at else None,
             }
         )
@@ -542,7 +544,9 @@ async def get_video_resource_diagnostics(
                 "owner": row.get("owner"),
                 "profile_id": row.get("profile_id"),
                 "job_state": row.get("job_state"),
-                "error_detail": row.get("error_json"),
+                "source_kind": row.get("source_kind"),
+                "source_id": row.get("source_id"),
+                "error_detail": row.get("attempt_error_json") or row.get("error_json"),
                 "age_ms": max(0, now_ms - int(started_at)) if started_at else None,
             }
         )

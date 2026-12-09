@@ -29,7 +29,7 @@ VideoClaw 埋点数据查询脚本（Shell + curl）
 
 模块:
   usage [YYYY-MM-DD | START_DATE END_DATE]   1. 按日期获取生成量（不传默认今天）
-  running                                     2. 当前运行状态
+  running                                     2. 当前运行状态（含 orphaned 分类）
   queue                                       3. 当前排队数
   resources                                   4. 当前资源池运行情况
   all [YYYY-MM-DD | START_DATE END_DATE]      一次性查询全部 4 项
@@ -50,7 +50,7 @@ format_json() {
   fi
 }
 
-call_api() {
+fetch_api() {
   local path="$1"
   local url="${BASE_URL%/}${path}"
   local tmp
@@ -68,8 +68,12 @@ call_api() {
     rm -f "$tmp"
     return 1
   fi
-  format_json < "$tmp"
+  cat "$tmp"
   rm -f "$tmp"
+}
+
+call_api() {
+  fetch_api "$1" | format_json
 }
 
 cmd_usage() {
@@ -83,7 +87,38 @@ cmd_usage() {
 }
 
 cmd_running() {
-  call_api "/api/analytics/running"
+  # running 与诊断聚合：隔离/停滞/孤儿认领需要 attempt 级信息，
+  # 直接复用管理员诊断接口，不另造重复查询。
+  # running_segments 只统计仍有等待方持有的作业；orphaned_segments>0
+  # 表示作业已无 wait 持有但未终态，监控应以此告警而不是漏看。
+  local running diag
+  running="$(fetch_api "/api/analytics/running")"
+  diag="$(fetch_api "/api/video/resources/diagnostics")"
+  if command -v jq >/dev/null 2>&1; then
+    jq -n --argjson running "$running" --argjson diagnostics "$diag" '
+      {
+        running: $running,
+        summary: {
+          running_segments: ([$running.users[]?.running_segments] | add // 0),
+          orphaned_segments: ([$running.users[]?.orphaned_segments] | add // 0),
+          queued_segments: ([$running.users[]?.queued_segments] | add // 0),
+          quarantined_segments: ([$running.users[]?.quarantined_segments] | add // 0),
+          stalled_segments: ([$running.users[]?.stalled_segments] | add // 0),
+          postprocess_segments: ([$running.users[]?.postprocess_segments] | add // 0),
+          cancelled_segments: ([$running.users[]?.cancelled_segments] | add // 0)
+        },
+        diagnostics: {
+          quarantined: $diagnostics.quarantined,
+          active_slots: $diagnostics.active_slots,
+          inflight: $diagnostics.inflight
+        }
+      }'
+  else
+    echo "=== running（orphaned_segments>0 表示无等待方的未终态作业） ==="
+    printf '%s\n' "$running"
+    echo "=== diagnostics（quarantined / active_slots / inflight） ==="
+    printf '%s\n' "$diag"
+  fi
 }
 
 cmd_queue() {

@@ -151,6 +151,161 @@ def test_wait_returns_published_canonical_from_job_result():
     assert events[-1]["published_paths"] == ["_media/out.mp4"]
 
 
+def test_wait_immediate_quarantine_cancels_and_returns_needs_reconciliation():
+    cancelled = []
+
+    class Dispatch:
+        def get_job(self, job_id):
+            return {"job_id": job_id, "state": "unknown", "error_json": {}}
+
+        def job_quarantine_reason(self, job_id):
+            return "engine_drain_unconfirmed"
+
+        def cancel_job(self, job_id, transport_factory=None):
+            cancelled.append((job_id, transport_factory))
+            return {}
+
+    marker = object()
+    handle = BatchHandle(batch_id="b", owner="u", job_ids={"seg": "job-1"})
+    results = VideoGenerationService(Dispatch(), transport_factory=marker).wait(
+        handle, timeout=1
+    )
+    assert results["seg"]["state"] == "failed"
+    assert results["seg"]["error"]["error_code"] == "needs_reconciliation"
+    assert results["seg"]["error"]["quarantine_reason"] == "engine_drain_unconfirmed"
+    assert cancelled == [("job-1", marker)]
+
+
+def test_wait_heartbeat_stale_keeps_waiting_for_remote_result():
+    class Dispatch:
+        def __init__(self):
+            self.polls = 0
+
+        def get_job(self, job_id):
+            self.polls += 1
+            if self.polls < 3:
+                return {"job_id": job_id, "state": "unknown", "error_json": {}}
+            return {"job_id": job_id, "state": "succeeded", "result_json": {}}
+
+        def job_quarantine_reason(self, job_id):
+            return "heartbeat_stale"
+
+        def cancel_job(self, job_id, transport_factory=None):
+            return {}
+
+    handle = BatchHandle(batch_id="b", owner="u", job_ids={"seg": "job-1"})
+    results = VideoGenerationService(Dispatch(), poll_interval=0.01).wait(
+        handle, timeout=1
+    )
+    assert results["seg"]["state"] == "succeeded"
+
+
+def test_wait_timeout_uses_last_job_state_for_error_code():
+    class Dispatch:
+        def get_job(self, job_id):
+            state = {"queued": "queued", "running": "running", "unknown": "unknown"}[job_id]
+            return {"job_id": job_id, "state": state, "error_json": {}}
+
+        def cancel_job(self, job_id, transport_factory=None):
+            return {}
+
+    handle = BatchHandle(
+        batch_id="b",
+        owner="u",
+        job_ids={"q": "queued", "r": "running", "u": "unknown"},
+    )
+    results = VideoGenerationService(Dispatch(), poll_interval=0.01).wait(
+        handle, timeout=0
+    )
+    assert results["q"]["error"]["error_code"] == "queue_timeout"
+    assert results["r"]["error"]["error_code"] == "generation_timeout"
+    assert results["u"]["error"]["error_code"] == "needs_reconciliation"
+
+
+def test_wait_registers_waiter_and_clears_after_return():
+    import threading
+    import time
+
+    class Dispatch:
+        def get_job(self, job_id):
+            return {"job_id": job_id, "state": "queued"}
+
+        def cancel_job(self, job_id, transport_factory=None):
+            return {}
+
+    service = VideoGenerationService(Dispatch(), poll_interval=0.01)
+    handle = BatchHandle(batch_id="b", owner="u", job_ids={"seg": "job-1"})
+    thread = threading.Thread(target=lambda: service.wait(handle, timeout=0.2))
+    thread.start()
+    time.sleep(0.05)
+    assert service.has_waiter("job-1")
+    thread.join(1)
+    assert not service.has_waiter("job-1")
+
+
+def test_wait_registry_tracks_foreground_and_background_waits():
+    import threading
+    import time
+
+    class Dispatch:
+        def get_job(self, job_id):
+            return {"job_id": job_id, "state": "queued"}
+
+        def cancel_job(self, job_id, transport_factory=None):
+            return {}
+
+    service = VideoGenerationService(Dispatch(), poll_interval=0.01)
+    foreground = BatchHandle(batch_id="fg", owner="u", job_ids={"seg": "job-fg"})
+    background = BatchHandle(batch_id="bg", owner="u", job_ids={"seg": "job-bg"})
+    threads = [
+        threading.Thread(target=lambda: service.wait(foreground, timeout=0.2)),
+        threading.Thread(target=lambda: service.wait(background, timeout=0.2)),
+    ]
+    for thread in threads:
+        thread.start()
+    deadline = time.time() + 1
+    while time.time() < deadline and not {"job-fg", "job-bg"} <= service.waiting_job_ids():
+        time.sleep(0.01)
+    # 前台执行与后台重新生成的等待都经由 wait()，注册表一视同仁。
+    assert service.waiting_job_ids() == frozenset({"job-fg", "job-bg"})
+    for thread in threads:
+        thread.join(1)
+    assert service.waiting_job_ids() == frozenset()
+
+
+def test_wait_only_cancels_its_own_pending_jobs():
+    import threading
+    import time
+
+    cancelled = []
+
+    class Dispatch:
+        def get_job(self, job_id):
+            return {"job_id": job_id, "state": "queued"}
+
+        def cancel_job(self, job_id, transport_factory=None):
+            cancelled.append(job_id)
+            return {}
+
+    service = VideoGenerationService(Dispatch(), poll_interval=0.01)
+    background = BatchHandle(batch_id="bg", owner="u", job_ids={"seg": "job-bg"})
+    foreground = BatchHandle(batch_id="fg", owner="u", job_ids={"seg": "job-fg"})
+    background_thread = threading.Thread(
+        target=lambda: service.wait(background, timeout=0.3)
+    )
+    background_thread.start()
+    deadline = time.time() + 1
+    while time.time() < deadline and not service.has_waiter("job-bg"):
+        time.sleep(0.01)
+
+    service.wait(foreground, timeout=0)
+    # 前台结束只取消本次执行的作业，不按会话取消后台重新生成。
+    assert cancelled == ["job-fg"]
+    assert service.has_waiter("job-bg")
+    background_thread.join(1)
+    assert cancelled == ["job-fg", "job-bg"]
+
+
 def test_submit_freezes_normalized_parameters_into_final_request():
     from types import SimpleNamespace
     from core.identity import owner_key

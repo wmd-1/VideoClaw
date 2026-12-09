@@ -68,8 +68,22 @@ async def get_usage_analytics(
 
 @router.get("/running")
 async def get_running_analytics(_: CurrentUser = Depends(require_admin)):
-    """当前运行状态：正在运行的用户列表，含用户名、总任务数、总生成段数、已完成总段数。"""
-    return await run_in_threadpool(AnalyticsRepo().running_summary)
+    """当前运行状态：按会话批次区分 running/orphaned 等分类。"""
+
+    def _load():
+        # 等待方注册表是进程内事实：只有仍有 wait 持有的作业才算 running，
+        # 不能 join sessions.status/session_stage_working，以免漏掉后台重新生成。
+        from core.video_dispatch_runtime import get_dispatch_runtime
+
+        runtime = get_dispatch_runtime()
+        waiting = (
+            runtime.generation.waiting_job_ids()
+            if runtime is not None
+            else frozenset()
+        )
+        return AnalyticsRepo().running_summary(waiting_job_ids=waiting)
+
+    return await run_in_threadpool(_load)
 
 
 @router.get("/queue")

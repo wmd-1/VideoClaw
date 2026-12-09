@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import uuid
+from types import SimpleNamespace
 
 from core.identity import owner_key as make_owner_key
 from db import database
@@ -145,7 +146,7 @@ def test_queue_analytics_requires_admin_and_counts_queued_jobs(client):
                     cur.execute("DELETE FROM video_dispatch_jobs WHERE owner = ANY(%s)", (owners,))
 
 
-def test_running_analytics_aggregates_active_users_and_excludes_pure_queued_or_done(client):
+def test_running_analytics_aggregates_active_users_and_excludes_pure_queued_or_done(client, monkeypatch):
     repo = VideoDispatchRepo()
     suffix = uuid.uuid4().hex[:8]
     login_active = f"alice-{suffix}"
@@ -168,6 +169,7 @@ def test_running_analytics_aggregates_active_users_and_excludes_pure_queued_or_d
                     "request_key": f"rk-a1-{suffix}",
                     "item_id": f"seg-{i}",
                     "source_kind": "workflow",
+                    "source_id": f"session-a1-{suffix}",
                     "execution_id": f"exec-a1-{suffix}",
                     "dispatch_mode": "auto",
                     "profile_id": "pool-a",
@@ -232,12 +234,21 @@ def test_running_analytics_aggregates_active_users_and_excludes_pure_queued_or_d
         ).jobs
         repo.set_job_state(job_id=t_carol[0]["job_id"], state="succeeded", expected_states=("queued",))
 
+        monkeypatch.setattr(
+            "core.video_dispatch_runtime.get_dispatch_runtime",
+            lambda: SimpleNamespace(
+                generation=SimpleNamespace(
+                    waiting_job_ids=lambda: frozenset({t1[1]["job_id"]})
+                )
+            ),
+        )
         resp = client.get("/api/analytics/running", headers={"X-User-Login-Name": "admin"})
         assert resp.status_code == 200, resp.text
         body = resp.json()
         assert body["running_users"] == 1
         assert body["users"] == [
             {
+                "owner": owner_active,
                 "username": login_active,
                 "total_tasks": 1,
                 "total_segments": 3,
@@ -245,6 +256,30 @@ def test_running_analytics_aggregates_active_users_and_excludes_pure_queued_or_d
                 "running_segments": 1,
                 "queued_segments": 1,
                 "failed_segments": 0,
+                "cancelled_segments": 0,
+                "stalled_segments": 0,
+                "quarantined_segments": 0,
+                "postprocess_segments": 0,
+                "orphaned_segments": 0,
+            }
+        ]
+        assert body["batches"] == [
+            {
+                "owner": owner_active,
+                "username": login_active,
+                "source_kind": "workflow",
+                "source_id": f"session-a1-{suffix}",
+                "task_id": f"exec-a1-{suffix}",
+                "total_segments": 3,
+                "completed_segments": 1,
+                "running_segments": 1,
+                "queued_segments": 1,
+                "failed_segments": 0,
+                "cancelled_segments": 0,
+                "stalled_segments": 0,
+                "quarantined_segments": 0,
+                "postprocess_segments": 0,
+                "orphaned_segments": 0,
             }
         ]
     finally:
@@ -252,6 +287,144 @@ def test_running_analytics_aggregates_active_users_and_excludes_pure_queued_or_d
             with conn.transaction():
                 with conn.cursor() as cur:
                     cur.execute("DELETE FROM video_dispatch_jobs WHERE owner = ANY(%s)", (owners,))
+
+
+def test_running_analytics_classifies_orphaned_unknown_without_waiter(client):
+    repo = VideoDispatchRepo()
+    suffix = uuid.uuid4().hex[:8]
+    login = f"dave-{suffix}"
+    owner = make_owner_key(login)
+    session_id = f"session-orphan-{suffix}"
+    try:
+        job = repo.enqueue_batch(
+            owner=owner,
+            batch_id=f"b-d1-{suffix}",
+            jobs=[
+                {
+                    "request_key": f"rk-d1-{suffix}",
+                    "item_id": "seg-1",
+                    "source_kind": "workflow",
+                    "source_id": session_id,
+                    "execution_id": f"exec-d1-{suffix}",
+                    "dispatch_mode": "auto",
+                    "profile_id": "pool-a",
+                    "snapshot_json": {"owner_login": login},
+                }
+            ],
+        ).jobs[0]
+        repo.set_job_state(job_id=job["job_id"], state="unknown", expected_states=("queued",))
+
+        resp = client.get("/api/analytics/running", headers={"X-User-Login-Name": "admin"})
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["running_users"] == 0
+        assert body["users"] == [
+            {
+                "owner": owner,
+                "username": login,
+                "total_tasks": 1,
+                "total_segments": 1,
+                "completed_segments": 0,
+                "running_segments": 0,
+                "queued_segments": 0,
+                "failed_segments": 0,
+                "cancelled_segments": 0,
+                "stalled_segments": 1,
+                "quarantined_segments": 0,
+                "postprocess_segments": 0,
+                "orphaned_segments": 1,
+            }
+        ]
+        assert body["batches"] == [
+            {
+                "owner": owner,
+                "username": login,
+                "source_kind": "workflow",
+                "source_id": session_id,
+                "task_id": f"exec-d1-{suffix}",
+                "total_segments": 1,
+                "completed_segments": 0,
+                "running_segments": 0,
+                "queued_segments": 0,
+                "failed_segments": 0,
+                "cancelled_segments": 0,
+                "stalled_segments": 1,
+                "quarantined_segments": 0,
+                "postprocess_segments": 0,
+                "orphaned_segments": 1,
+            }
+        ]
+    finally:
+        with database.get_pool().connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM video_dispatch_jobs WHERE owner = %s", (owner,))
+
+
+def test_running_analytics_keeps_background_waiter_as_running(client, monkeypatch):
+    repo = VideoDispatchRepo()
+    suffix = uuid.uuid4().hex[:8]
+    login = f"erin-{suffix}"
+    owner = make_owner_key(login)
+    session_id = f"session-bg-{suffix}"
+    try:
+        jobs = repo.enqueue_batch(
+            owner=owner,
+            batch_id=f"b-e1-{suffix}",
+            jobs=[
+                {
+                    "request_key": f"rk-e1-{suffix}",
+                    "item_id": f"seg-{i}",
+                    "source_kind": "workflow",
+                    "source_id": session_id,
+                    "execution_id": f"exec-e1-{suffix}",
+                    "dispatch_mode": "auto",
+                    "profile_id": "pool-a",
+                    "snapshot_json": {"owner_login": login},
+                }
+                for i in (1, 2)
+            ],
+        ).jobs
+        # 后台重新生成持有 seg-1，seg-2 已无等待方；同一会话下两类必须分开。
+        repo.set_job_state(job_id=jobs[0]["job_id"], state="running", expected_states=("queued",))
+        repo.set_job_state(job_id=jobs[1]["job_id"], state="unknown", expected_states=("queued",))
+        monkeypatch.setattr(
+            "core.video_dispatch_runtime.get_dispatch_runtime",
+            lambda: SimpleNamespace(
+                generation=SimpleNamespace(
+                    waiting_job_ids=lambda: frozenset({jobs[0]["job_id"]})
+                )
+            ),
+        )
+
+        resp = client.get("/api/analytics/running", headers={"X-User-Login-Name": "admin"})
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["running_users"] == 1
+        assert body["batches"] == [
+            {
+                "owner": owner,
+                "username": login,
+                "source_kind": "workflow",
+                "source_id": session_id,
+                "task_id": f"exec-e1-{suffix}",
+                "total_segments": 2,
+                "completed_segments": 0,
+                "running_segments": 1,
+                "queued_segments": 0,
+                "failed_segments": 0,
+                "cancelled_segments": 0,
+                "stalled_segments": 1,
+                "quarantined_segments": 0,
+                "postprocess_segments": 0,
+                "orphaned_segments": 1,
+            }
+        ]
+    finally:
+        with database.get_pool().connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM video_dispatch_jobs WHERE owner = %s", (owner,))
 
 
 def test_usage_analytics_by_date_counts_videos_and_segments(client):

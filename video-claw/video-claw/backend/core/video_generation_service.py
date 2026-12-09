@@ -5,12 +5,26 @@ import hashlib
 import hmac
 import logging
 import secrets
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from core.video_reference_gate import limit_reference_images
+
+
+# 隔离原因分级：只有这些原因代表作业已明确不可恢复，等待方应立即收口。
+# heartbeat_stale/startup_residue/boot_changed/cancel_confirmed_pending 可能仍在运行或等待排空，
+# 必须继续核对，不能因 90 秒心跳误杀。
+_QUARANTINE_IMMEDIATE = frozenset({
+    "engine_drain_unconfirmed",
+    "instance_removed",
+    "submission_unknown",
+    "submit_unknown",
+    "dispatch_unknown",
+    "endpoint_binding_unknown",
+})
 
 
 class GrantError(PermissionError):
@@ -384,9 +398,72 @@ class BatchHandle:
 class VideoGenerationService:
     """批量轻量入队与订阅结果；由 workflow/agent 消费，不在模型层实现。"""
 
-    def __init__(self, dispatch: Any, *, poll_interval: float = 0.2) -> None:
+    def __init__(
+        self,
+        dispatch: Any,
+        *,
+        poll_interval: float = 0.2,
+        transport_factory: Optional[Callable[[Any, Mapping[str, Any]], Any]] = None,
+    ) -> None:
         self._dispatch = dispatch
         self._poll_interval = max(0.01, float(poll_interval))
+        self._transport_factory = transport_factory
+        self._waiting_lock = threading.Lock()
+        self._waiting_jobs: set[str] = set()
+
+    def _register_waits(self, job_ids) -> None:
+        with self._waiting_lock:
+            self._waiting_jobs.update(str(job_id) for job_id in job_ids)
+
+    def _unregister_waits(self, job_ids) -> None:
+        with self._waiting_lock:
+            self._waiting_jobs.difference_update(str(job_id) for job_id in job_ids)
+
+    def has_waiter(self, job_id: str) -> bool:
+        with self._waiting_lock:
+            return str(job_id) in self._waiting_jobs
+
+    def waiting_job_ids(self) -> frozenset[str]:
+        with self._waiting_lock:
+            return frozenset(self._waiting_jobs)
+
+    def _cancel_job(self, job_id: str) -> None:
+        try:
+            try:
+                self._dispatch.cancel_job(
+                    job_id, transport_factory=self._transport_factory
+                )
+            except TypeError:
+                # 兼容只接收 job_id 的测试 Fake/旧调用点。
+                self._dispatch.cancel_job(job_id)
+        except Exception:  # noqa: BLE001 - 停止/超时必须继续收尾
+            logger.warning("cancel job failed: %s", job_id, exc_info=True)
+
+    def _quarantine_reason(self, job_id: str) -> str:
+        getter = getattr(self._dispatch, "job_quarantine_reason", None)
+        if getter is None:
+            return ""
+        try:
+            return str(getter(job_id) or "")
+        except Exception:  # noqa: BLE001 - 诊断失败不阻断等待
+            logger.warning("quarantine reason lookup failed: %s", job_id, exc_info=True)
+            return ""
+
+    @staticmethod
+    def _timeout_error_code(state: str) -> str:
+        if state in ("unknown", "reconciling"):
+            return "needs_reconciliation"
+        if state in ("queued", ""):
+            return "queue_timeout"
+        return "generation_timeout"
+
+    @staticmethod
+    def _timeout_reason(code: str) -> str:
+        if code == "needs_reconciliation":
+            return "作业需人工核对，本地等待已超时"
+        if code == "generation_timeout":
+            return "视频生成超时，可重试"
+        return "本地等待超时"
 
     def submit(
         self,
@@ -507,6 +584,8 @@ class VideoGenerationService:
     ) -> Dict[str, Dict[str, Any]]:
         deadline = None if timeout is None else time.monotonic() + float(timeout)
         pending = dict(handle.job_ids)
+        registered = [str(job_id) for job_id in pending.values()]
+        self._register_waits(registered)
         results: Dict[str, Dict[str, Any]] = {}
         last_state: Dict[str, str] = {}
 
@@ -517,93 +596,110 @@ class VideoGenerationService:
             if on_event is not None:
                 on_event({"item_id": item_id, "state": state, **payload})
 
-        while pending:
-            if cancel_check is not None and cancel_check():
-                for item_id, job_id in list(pending.items()):
-                    try:
-                        self._dispatch.cancel_job(job_id)
-                    except Exception:  # noqa: BLE001 - 停止必须继续收尾
-                        logger.warning("cancel job failed: %s", job_id, exc_info=True)
-                    results[item_id] = {"state": "cancelled", "error": {"error_type": "cancelled"}}
-                    emit(item_id, "failed", {"error": {"error_type": "cancelled"}})
-                    pending.pop(item_id, None)
-                break
-            if deadline is not None and time.monotonic() >= deadline:
-                for item_id in list(pending):
-                    stalled = last_state.get(item_id) in ("unknown", "reconciling")
-                    error = {
-                        "error_code": (
-                            "needs_reconciliation" if stalled else "queue_timeout"
-                        ),
-                        "reason": (
-                            "作业需人工核对，本地等待已超时"
-                            if stalled
-                            else "本地等待超时"
-                        ),
-                    }
-                    results[item_id] = {"state": "failed", "error": error}
-                    emit(item_id, "failed", {"error": error})
-                    pending.pop(item_id, None)
-                break
+        try:
+            while pending:
+                if cancel_check is not None and cancel_check():
+                    for item_id, job_id in list(pending.items()):
+                        self._cancel_job(job_id)
+                        results[item_id] = {
+                            "state": "cancelled",
+                            "error": {"error_type": "cancelled"},
+                        }
+                        emit(item_id, "failed", {"error": {"error_type": "cancelled"}})
+                        pending.pop(item_id, None)
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    for item_id, job_id in list(pending.items()):
+                        job = self._dispatch.get_job(job_id)
+                        state = str((job or {}).get("state") or last_state.get(item_id) or "")
+                        code = self._timeout_error_code(state)
+                        self._cancel_job(job_id)
+                        error = {
+                            "error_code": code,
+                            "reason": self._timeout_reason(code),
+                        }
+                        results[item_id] = {"state": "failed", "error": error}
+                        emit(item_id, "failed", {"error": error})
+                        pending.pop(item_id, None)
+                    break
 
-            for item_id, job_id in list(pending.items()):
-                job = self._dispatch.get_job(job_id)
-                if job is None:
-                    continue
-                state = str(job.get("state") or "queued")
-                if state == "succeeded":
-                    result = job.get("result_json") or {}
-                    download = result.get("download") if isinstance(result, dict) else {}
-                    save_path = (
-                        download.get("save_path")
-                        if isinstance(download, dict)
-                        else job.get("save_path")
-                    )
-                    published = (
-                        result.get("published")
-                        if isinstance(result, dict)
-                        else None
-                    )
-                    success = {"state": "succeeded", "save_path": save_path}
-                    if published is not None:
-                        success["published"] = published
-                        paths = [
-                            str(item.get("public_path") or "")
-                            for item in (published.get("published") or [])
-                            if isinstance(item, dict) and item.get("public_path")
-                        ]
-                        success["published_paths"] = paths
-                    results[item_id] = success
-                    event_payload = {"save_path": save_path}
-                    if published is not None:
-                        event_payload["published"] = published
-                        event_payload["published_paths"] = success["published_paths"]
-                    emit(item_id, "done", event_payload)
-                    pending.pop(item_id, None)
-                elif state == "unknown":
-                    error = job.get("error_json") or {}
-                    if str(error.get("error_code") or "") != "dispatch_unknown":
-                        # 轮询 unknown 且已有 remote id：远端可能仍可恢复，
-                        # 交给下一轮 reconcile；本地继续等待到成功/失败/超时。
+                for item_id, job_id in list(pending.items()):
+                    job = self._dispatch.get_job(job_id)
+                    if job is None:
+                        continue
+                    state = str(job.get("state") or "queued")
+                    if state in ("unknown", "reconciling"):
+                        reason = self._quarantine_reason(job_id)
+                        if reason in _QUARANTINE_IMMEDIATE:
+                            self._cancel_job(job_id)
+                            error = {
+                                "error_code": "needs_reconciliation",
+                                "reason": "作业已隔离，需要人工核对",
+                                "quarantine_reason": reason,
+                            }
+                            results[item_id] = {"state": "failed", "error": error}
+                            emit(item_id, "failed", {"error": error})
+                            pending.pop(item_id, None)
+                            continue
+                        if state == "unknown":
+                            error = job.get("error_json") or {}
+                            if str(error.get("error_code") or "") == "dispatch_unknown":
+                                # 无 remote id 的提交 unknown：已在服务侧隔离，本地立即失败。
+                                error = {
+                                    "error_code": "dispatch_unknown",
+                                    "reason": "提交结果未知，作业已进入人工核对",
+                                }
+                                results[item_id] = {"state": "failed", "error": error}
+                                emit(item_id, "failed", {"error": error})
+                                pending.pop(item_id, None)
+                                continue
+                        # heartbeat_stale/startup_residue 等原因：远端仍可能恢复，继续等待。
                         emit(item_id, state, {})
                         continue
-                    # 无 remote id 的提交 unknown：已在服务侧隔离，本地立即失败。
-                    error = {
-                        "error_code": "dispatch_unknown",
-                        "reason": "提交结果未知，作业已进入人工核对",
-                    }
-                    results[item_id] = {"state": "failed", "error": error}
-                    emit(item_id, "failed", {"error": error})
-                    pending.pop(item_id, None)
-                elif state in ("failed", "cancelled"):
-                    error = job.get("error_json") or {}
-                    results[item_id] = {"state": state, "error": error}
-                    emit(item_id, "failed", {"error": error})
-                    pending.pop(item_id, None)
-                else:
-                    emit(item_id, state, {})
-            if pending:
-                time.sleep(self._poll_interval)
+                    if state == "succeeded":
+                        result = job.get("result_json") or {}
+                        download = result.get("download") if isinstance(result, dict) else {}
+                        save_path = (
+                            download.get("save_path")
+                            if isinstance(download, dict)
+                            else job.get("save_path")
+                        )
+                        published = (
+                            result.get("published")
+                            if isinstance(result, dict)
+                            else None
+                        )
+                        success = {"state": "succeeded", "save_path": save_path}
+                        if published is not None:
+                            success["published"] = published
+                            paths = [
+                                str(item.get("public_path") or "")
+                                for item in (published.get("published") or [])
+                                if isinstance(item, dict) and item.get("public_path")
+                            ]
+                            success["published_paths"] = paths
+                        results[item_id] = success
+                        event_payload = {"save_path": save_path}
+                        if published is not None:
+                            event_payload["published"] = published
+                            event_payload["published_paths"] = success["published_paths"]
+                        emit(item_id, "done", event_payload)
+                        pending.pop(item_id, None)
+                    elif state in ("failed", "cancelled"):
+                        error = job.get("error_json") or {}
+                        results[item_id] = {"state": state, "error": error}
+                        emit(item_id, "failed", {"error": error})
+                        pending.pop(item_id, None)
+                    else:
+                        emit(item_id, state, {})
+                if pending:
+                    time.sleep(self._poll_interval)
+        except BaseException:
+            for job_id in list(pending.values()):
+                self._cancel_job(job_id)
+            raise
+        finally:
+            self._unregister_waits(registered)
         return results
 
 

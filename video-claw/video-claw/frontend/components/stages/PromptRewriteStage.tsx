@@ -118,6 +118,7 @@ export default function PromptRewriteStage({
   showConfirm,
   isRunning,
   stagesReady = true,
+  onNavigateStage,
 }: StageViewProps) {
   const artifact = (state.artifact || {}) as PromptRewriteArtifact;
   const items: RewriteItem[] = useMemo(
@@ -281,6 +282,28 @@ export default function PromptRewriteStage({
                   ? `执行失败：${state.error || '未知错误'}`
                   : '暂无改写结果'}
           </p>
+          {state.status !== 'running' && (
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              <button
+                type="button"
+                disabled={!stagesReady}
+                onClick={onExecute}
+                className="rounded-lg bg-purple-600 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-purple-700 disabled:cursor-not-allowed disabled:bg-gray-300"
+              >
+                补齐改写
+              </button>
+              {onNavigateStage && (
+                <button
+                  type="button"
+                  disabled={!stagesReady}
+                  onClick={() => onNavigateStage('storyboard')}
+                  className="rounded-lg border border-gray-200 bg-white px-4 py-2 text-xs font-medium text-gray-700 transition-colors hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  回到分镜重跑
+                </button>
+              )}
+            </div>
+          )}
         </div>
         {confirmDisabledReason && (
           <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-700">

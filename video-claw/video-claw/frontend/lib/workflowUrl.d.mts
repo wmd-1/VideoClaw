@@ -5,3 +5,5 @@ export function buildWorkflowUrl(
 ): string;
 
 export function withPreservedUser(href: string, currentSearch: string): string;
+
+export function buildStageExecutePath(sessionId: string, stage: string): string;

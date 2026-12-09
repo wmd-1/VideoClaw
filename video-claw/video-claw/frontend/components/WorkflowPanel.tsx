@@ -37,6 +37,8 @@ import { assessPromptRewrite } from '@/lib/promptRewriteQuality';
 import ModelFallbackDialog from './ModelFallbackDialog';
 import HomePage, { type ProjectParams } from './HomePage';
 import { fetchVideoProfiles } from '@/lib/videoPools';
+import { deriveDispatchNotice } from '@/lib/dispatchNotice.mjs';
+import { deriveDownstreamStage, selectResumeStage } from '@/lib/stageProjection.mjs';
 import { buildWorkflowUrl } from '@/lib/workflowUrl.mjs';
 import { useIdentity } from '@/lib/identityGuard';
 import {
@@ -347,6 +349,7 @@ export default function WorkflowPanel() {
   // 手动模式确认剧本前的站内提示；取消时不改变执行链状态。
   const [scriptConfirmStage, setScriptConfirmStage] = useState<string | null>(null);
   const [dispatchNotice, setDispatchNotice] = useState('');
+  const [operationNotice, setOperationNotice] = useState('');
   // cast 后台重解析完成信号：角色/场景 artifact 不随 scriptControl 刷新，需要额外拉一次快照。
   const [castReparseSettled, setCastReparseSettled] = useState(0);
   const [modelConfigError, setModelConfigError] = useState('');
@@ -392,13 +395,12 @@ export default function WorkflowPanel() {
     const refreshDispatchNotice = async () => {
       try {
         const payload = await fetchVideoProfiles();
-        if (payload.dispatch_stopped || !payload.dispatch_enabled) {
-          setDispatchNotice('视频资源拥堵，请稍后再试');
-        } else if (!payload.profiles.some(p => p.dispatchable)) {
-          setDispatchNotice('暂无就绪的视频资源池；自动模式会提示配置引导。');
-        } else {
-          setDispatchNotice('');
-        }
+        setDispatchNotice(deriveDispatchNotice({
+          dispatchStopped: Boolean(payload.dispatch_stopped),
+          dispatchEnabled: Boolean(payload.dispatch_enabled),
+          profiles: payload.profiles || [],
+          activeStage,
+        }));
       } catch {
         // 后端短暂不可达时保留上一条提示，避免提示在“有/无”之间闪烁。
       }
@@ -415,7 +417,7 @@ export default function WorkflowPanel() {
       window.removeEventListener('focus', onVisible);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, []);
+  }, [activeStage]);
   // 超时态“停止任务”失败反馈（后端不可达时保留横幅不静默清除，tasks 4.3）
   const [timeoutStopError, setTimeoutStopError] = useState<string | null>(null);
   /**
@@ -911,9 +913,16 @@ export default function WorkflowPanel() {
     // MUST NOT 在失败态下走早退：否则"载入失败 → 重试"会被当成同会话导航而跳过取数（design D5/D7 的交叉点）。
     if (sid === sessionRef.current && !sessionLoadError) {
       const runningStage = stageOrder.find(s => stageStates[s]?.status === 'running');
-      const waitingStage = stageOrder.find(s => stageStates[s]?.status === 'waiting');
+      // 停止点以 URL target 与后端 current_stage 为准：不能用第一个 waiting 阶段，
+      // 否则下游因占位条目尚未执行而 waiting 时会误跳到 video_generation。
       const lastCompleted = [...stageOrder].reverse().find(s => stageStates[s]?.status === 'completed');
-      const stage = targetStage || runningStage || waitingStage || lastCompleted || stageOrder[0];
+      const stage = selectResumeStage({
+        targetStage,
+        currentStage: currentStageFromSession,
+        runningStage,
+        lastCompleted,
+        stageOrder: ALL_stageOrder,
+      }) || stageOrder[0];
       setActiveStage(stage);
       // 同会话快路径也要把 session/stage 写回地址栏：从历史卡片进入时若 sessionRef 已被
       // enterSession 同步置位但 router.push 尚未生效，早退原本只改内存不写 URL，会让
@@ -1666,7 +1675,7 @@ export default function WorkflowPanel() {
   ) => {
     if (!sessionId || chainRunningRef.current) return;
     if (!stagesReady) {
-      setDispatchNotice('阶段列表加载中，请稍后再确认继续。');
+      setOperationNotice('阶段列表加载中，请稍后再确认继续。');
       return;
     }
     // 手动模式推进剧本前展示站内确认弹窗；第二次进入才真正启动执行链。
@@ -1777,7 +1786,7 @@ export default function WorkflowPanel() {
           if (cont.status !== 'ready' && cont.status !== 'completed') {
             const message = cont.message || cont.openclaw || '当前状态不允许继续，请检查会话状态。';
             commitStageState(token, completedStage, { error: message });
-            setDispatchNotice(message);
+            setOperationNotice(message);
             return false;
           }
           commitStageState(token, completedStage, { status: 'completed', reconfirm: false, progressMessage: '已自动确认' });
@@ -1798,7 +1807,7 @@ export default function WorkflowPanel() {
               reconfirm: nextStatus === 'reconfirm',
             });
             commitSessionView(token, { currentStage: nextStage, activeStage: nextStage });
-            setDispatchNotice(
+            setOperationNotice(
               nextStatus === 'reconfirm'
                 ? `阶段 ${nextStage} 需要重新确认，自动链已停止。`
                 : `阶段 ${nextStage} 需要用户确认，自动链已停止。`,
@@ -1897,7 +1906,7 @@ export default function WorkflowPanel() {
   const handleIntervene = async (stageId: string, modifications: Record<string, unknown>) => {
     if (!sessionId) return;
     if (!stagesReady) {
-      setDispatchNotice('阶段列表加载中，请稍后再试。');
+      setOperationNotice('阶段列表加载中，请稍后再试。');
       return;
     }
     // 条目级重试/修订同样是一条新执行链：清除历史停止标记，避免 runStage 首行直接 Stopped。
@@ -2268,7 +2277,7 @@ export default function WorkflowPanel() {
   const handleExecute = async (stageId: string) => {
     if (!sessionId || chainRunningRef.current) return;
     if (!stagesReady) {
-      setDispatchNotice('阶段列表加载中，请稍后再试。');
+      setOperationNotice('阶段列表加载中，请稍后再试。');
       return;
     }
     const token = currentToken();
@@ -2345,7 +2354,7 @@ export default function WorkflowPanel() {
   const handleRegenerate = async (stageId: string) => {
     if (!sessionId || chainRunningRef.current) return;
     if (!stagesReady) {
-      setDispatchNotice('阶段列表加载中，请稍后再试。');
+      setOperationNotice('阶段列表加载中，请稍后再试。');
       return;
     }
     // 重生成的链起点：此令牌贯穿 getArtifact / runStage / getProjectStatus 后的全部写入（design D9）
@@ -2571,6 +2580,9 @@ export default function WorkflowPanel() {
     });
     const showConfirm = !hasSubsequentExecution;
 
+    // 后续阶段横幅与 showConfirm 同一口径：pending/waiting/stopped 不算已执行。
+    const downstreamStage = deriveDownstreamStage({ stageOrder, activeStage, stageStates });
+
     // 计算是否有待生成的项（角色/场景、参考图、视频阶段）；失败条目（含历史版本）也视为待处理，允许阶段级重跑
     // reference 模式下参考图阶段不产出分镜图：该阶段的“待生成”恒为 false，
     // 避免分镜同步写入的占位条目把「继续生成」变回可点（reference-mode-skip-scene-images D5）
@@ -2613,11 +2625,6 @@ export default function WorkflowPanel() {
 
     // 计算后续阶段是否已开始（剧本、分镜阶段）
     const hasNextStageStarted = hasSubsequentExecution;
-    const downstreamStage = stageOrder.slice(idx + 1).find(stage => {
-      const status = stageStates[stage]?.status;
-      return status === 'running' || status === 'completed' || status === 'error'
-        || status === 'waiting' || status === 'stopped';
-    });
 
     // 传递参考图阶段的 artifact 到视频生成阶段用于依赖检查
     const referenceArtifact = activeStage === 'video_generation' && stageOrder.includes('reference_generation')
@@ -2699,6 +2706,7 @@ export default function WorkflowPanel() {
         stagesReady={stagesReady}
         scriptArtifact={scriptArtifact}
         flaggedItems={flaggedByStage[activeStage]}
+        dispatchNotice={dispatchNotice}
         onNavigateStage={handleStageClick}
         scriptLocked={scriptControl.locked}
         castReparse={scriptControl.reparse}
@@ -2764,9 +2772,15 @@ export default function WorkflowPanel() {
         castReparseActive={Boolean(scriptControl.reparse && ['pending', 'running', 'superseded'].includes(scriptControl.reparse.status))}
       />
 
-      {dispatchNotice && (
+      {dispatchNotice && activeStage !== 'video_generation' && (
         <div className="border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-center text-[11px] text-amber-700">
           {dispatchNotice}
+        </div>
+      )}
+
+      {operationNotice && (
+        <div className="border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-center text-[11px] text-amber-700">
+          {operationNotice}
         </div>
       )}
 

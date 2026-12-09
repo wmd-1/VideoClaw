@@ -89,6 +89,8 @@ export interface StageViewProps {
   scriptArtifact?: unknown;
   /** 本阶段需要标红的条目（item id → 缺失说明） */
   flaggedItems?: Record<string, FlaggedItem>;
+  /** 资源池拥堵/配置引导提示（仅视频阶段消费） */
+  dispatchNotice?: string;
   /** 跳转到指定阶段（用于“前往重新选择/重生成”） */
   onNavigateStage?: (stage: string) => void;
   /** 剧本锁与后台 cast 重解析的权威状态投影 */

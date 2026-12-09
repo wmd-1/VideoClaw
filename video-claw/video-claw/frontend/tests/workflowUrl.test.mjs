@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { buildWorkflowUrl, withPreservedUser } from '../lib/workflowUrl.mjs';
+import { buildStageExecutePath, buildWorkflowUrl, withPreservedUser } from '../lib/workflowUrl.mjs';
 
 test('buildWorkflowUrl keeps User and rewrites session/stage', () => {
   assert.equal(
@@ -31,4 +31,11 @@ test('withPreservedUser keeps User on navigation but drops session/stage', () =>
 
 test('withPreservedUser does not override an explicit User in the target', () => {
   assert.equal(withPreservedUser('/settings?User=other', '?User=yy'), '/settings?User=other');
+});
+
+test('buildStageExecutePath points at the streaming prompt_rewrite endpoint', () => {
+  assert.equal(
+    buildStageExecutePath('sid-1', 'prompt_rewrite'),
+    '/api/project/sid-1/execute/prompt_rewrite',
+  );
 });

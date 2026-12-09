@@ -367,8 +367,11 @@ class DispatchService:
         self._defer_postprocess = False
         self._configuration_error = False
         self._last_pool = None
-        self._owner_cursor: Deque[str] = deque()
+        self._owner_last_granted: Dict[str, int] = {}
+        self._owner_grant_seq = 0
         self._source_cursors: Dict[str, Deque[tuple[str, str]]] = {}
+        self._quarantine_next_poll: Dict[str, float] = {}
+        self._quarantine_poll_delay: Dict[str, float] = {}
         self._deleting_sources: set[tuple[str, str]] = set()
         self._waker: Optional[Callable[[], None]] = None
 
@@ -802,51 +805,68 @@ class DispatchService:
         batch_counts: Dict[str, int] = dict(runtime.batch_inflight)
         total_inflight = len(runtime.occupied_keys)
         blocked_jobs: set[str] = set()
-        active_owners = set(owner_queues)
-        self._owner_cursor = deque(owner for owner in self._owner_cursor if owner in active_owners)
-        for owner in owner_queues:
-            if owner not in self._owner_cursor:
-                self._owner_cursor.append(owner)
-        owners = self._owner_cursor
+        blocked_owners: set[str] = set()
+        owner_counts: Dict[str, int] = dict(capacity.owner_active)
+        active_owners = list(owner_queues)
 
-        while owners and total_inflight < runtime.global_limit:
-            progressed = 0
-            for _ in range(len(owners)):
-                if total_inflight >= runtime.global_limit:
-                    break
-                owner = owners[0]
-                owners.rotate(-1)
-                job = self._next_job(
-                    owner_queues[owner],
-                    blocked_jobs,
-                    batch_counts,
-                    runtime,
-                    capacity, owner=owner,
-                )
-                if job is None:
-                    continue
-                outcome = self._attempt_dispatch(
-                    job,
-                    runtime=runtime,
-                    transport_factory=transport_factory,
-                    occupied=occupied,
-                    blocked=blocked,
-                    batch_counts=batch_counts,
-                    report=report,
-                )
-                if outcome == "granted":
-                    capacity.consume(self._capacity_job(job))
-                    progressed += 1
-                    total_inflight += 1
-                    self._pop_job(owner_queues[owner], job["job_id"])
-                    self._advance_source_cursor(owner, job)
-                    continue
-                if outcome in ("released", "terminal"):
-                    self._pop_job(owner_queues[owner], job["job_id"])
-                    continue
-                blocked_jobs.add(str(job["job_id"]))
-            if progressed == 0:
+        while total_inflight < runtime.global_limit:
+            candidates = [
+                owner
+                for owner in active_owners
+                if owner_queues.get(owner) and owner not in blocked_owners
+            ]
+            if not candidates:
                 break
+            # 动态 cap：只有存在其他 owner 排队时才把单个 owner 限到 2。
+            cap = 2 if len(candidates) >= 2 else None
+            if cap is not None:
+                candidates = [
+                    owner
+                    for owner in candidates
+                    if owner_counts.get(owner, 0) < cap
+                ]
+                if not candidates:
+                    break
+            owner = min(
+                candidates,
+                key=lambda item: (
+                    owner_counts.get(item, 0),
+                    self._owner_last_granted.get(item, 0),
+                ),
+            )
+            job = self._next_job(
+                owner_queues[owner],
+                blocked_jobs,
+                batch_counts,
+                runtime,
+                capacity, owner=owner,
+            )
+            if job is None:
+                blocked_owners.add(owner)
+                continue
+            outcome = self._attempt_dispatch(
+                job,
+                runtime=runtime,
+                transport_factory=transport_factory,
+                occupied=occupied,
+                blocked=blocked,
+                batch_counts=batch_counts,
+                report=report,
+            )
+            if outcome == "granted":
+                capacity.consume(self._capacity_job(job))
+                total_inflight += 1
+                owner_counts[owner] = owner_counts.get(owner, 0) + 1
+                self._owner_grant_seq += 1
+                self._owner_last_granted[owner] = self._owner_grant_seq
+                self._pop_job(owner_queues[owner], job["job_id"])
+                self._advance_source_cursor(owner, job)
+                continue
+            if outcome in ("released", "terminal"):
+                self._pop_job(owner_queues[owner], job["job_id"])
+                continue
+            blocked_owners.add(owner)
+            blocked_jobs.add(str(job["job_id"]))
         return report
 
     def _expire_or_block(
@@ -994,9 +1014,24 @@ class DispatchService:
         jobs: Sequence[Mapping[str, Any]],
     ) -> CapacitySnapshot:
         """生产容量快照：池槽、模式、执行上限与全局在途同一口径。"""
-        profile_slots = {
+        occupied = set(runtime.occupied_keys)
+        profile_active = {
             profile_id: len(
-                {member.resource_key for member in runtime.eligible_members(profile_id)}
+                {
+                    member.resource_key
+                    for member in runtime.eligible_members(profile_id)
+                    if member.resource_key in occupied
+                }
+            )
+            for profile_id in runtime.profiles
+        }
+        # 快照里的 profile_slots 代表“实际可派发空槽”，consume() 在同一 tick
+        # 继续递减；不能再用合格成员总数，否则 max_running_jobs>物理槽位时会超发。
+        profile_slots = {
+            profile_id: max(
+                0,
+                len({member.resource_key for member in runtime.eligible_members(profile_id)})
+                - profile_active.get(profile_id, 0),
             )
             for profile_id in runtime.profiles
         }
@@ -1010,6 +1045,7 @@ class DispatchService:
                 limits[execution_id] = self._execution_limit(job, runtime)
         try:
             execution_active = self._repo.execution_inflight_counts()
+            owner_active = self._repo.owner_inflight_counts()
         except DB_ERRORS as exc:
             raise DispatchUnavailable(f"调度账本不可用：{exc}") from exc
         return CapacitySnapshot(
@@ -1017,6 +1053,8 @@ class DispatchService:
             profile_modes=profile_modes,
             per_execution_limits=limits,
             execution_active=execution_active,
+            profile_active=profile_active,
+            owner_active=owner_active,
             global_limit=runtime.global_limit,
             active_global=len(runtime.occupied_keys),
         )
@@ -1460,6 +1498,23 @@ class DispatchService:
             raise DispatchUnavailable(f"调度账本不可用，已停止派发：{exc}") from exc
 
         for attempt in attempts:
+            attempt_id = str(attempt.get("attempt_id") or "")
+            quarantine_reason = str(attempt.get("quarantine_reason") or "")
+            if quarantine_reason:
+                next_poll = self._quarantine_next_poll.get(attempt_id)
+                if next_poll is None:
+                    # 首次发现隔离：本次立即核对一次，随后再退避，避免 0.5s 一次。
+                    self._quarantine_poll_delay[attempt_id] = 1.0
+                    self._quarantine_next_poll[attempt_id] = float(self._clock()) + 1.0
+                elif float(self._clock()) < next_poll:
+                    continue
+                else:
+                    delay = min(300.0, max(1.0, self._quarantine_poll_delay.get(attempt_id, 1.0) * 2))
+                    self._quarantine_poll_delay[attempt_id] = delay
+                    self._quarantine_next_poll[attempt_id] = float(self._clock()) + delay
+            else:
+                self._quarantine_next_poll.pop(attempt_id, None)
+                self._quarantine_poll_delay.pop(attempt_id, None)
             instance = runtime.instances.get(str(attempt.get("instance_id") or ""))
             if instance is None:
                 # 实例被整体删除：保留槽位并隔离，不查询/不重发，等待管理员核对。
@@ -2542,6 +2597,13 @@ class DispatchService:
             raise DispatchUnavailable(f"调度账本不可用：{exc}") from exc
         self.end_source_delete(source_kind, source_id)
 
+    def request_cancel_source(self, source_kind: str, source_id: str) -> int:
+        """停止接口同步落库取消意图；进程在后台线程前退出也不丢停止语义。"""
+        try:
+            return self._repo.mark_source_cancel_requested(source_kind, source_id)
+        except DB_ERRORS as exc:
+            raise DispatchUnavailable(f"调度账本不可用，停止取消未登记：{exc}") from exc
+
     def cancel_source(
         self,
         source_kind: str,
@@ -2611,9 +2673,11 @@ class DispatchService:
                     self._safe_state(job_id, "cancelled", expected=("queued", "reserved"))
                 else:
                     self._safe_state(job_id, "reconciling", expected=("submitting", "remote_queued", "running", "unknown"))
-            elif state == "submitted" and attempt.get("remote_job_id"):
+            else:
+                # 任何带远端 ID 的尝试都发取消请求：submitted/submitting/unknown
+                # 都可能仍在远端运行；cancel 返回 False/404 不能视为排空。
                 confirmed = False
-                if transport_factory is not None:
+                if attempt.get("remote_job_id") and transport_factory is not None:
                     runtime = self.runtime()
                     instance = runtime.instances.get(str(attempt.get("instance_id") or ""))
                     if instance is not None:
@@ -2647,22 +2711,17 @@ class DispatchService:
                         "downloading",
                     ),
                 )
-            else:
-                # submitting/unknown 或已提交但无通道：保留槽位，等待核对。
-                self._safe_state(
-                    job_id,
-                    "reconciling",
-                    expected=(
-                        "reserved",
-                        "submitting",
-                        "unknown",
-                        "remote_queued",
-                        "running",
-                    ),
-                )
             return self._repo.get_job(job_id) or {}
         except DB_ERRORS as exc:
             raise DispatchUnavailable(f"调度账本不可用：{exc}") from exc
+
+    def job_quarantine_reason(self, job_id: str) -> str:
+        """返回作业当前 attempt 的隔离原因；供等待方按原因分级收口。"""
+        attempt = self._repo.latest_attempt(job_id)
+        if attempt is None:
+            return ""
+        slot = self._repo.slot_for_attempt(str(attempt["attempt_id"]))
+        return str((slot or {}).get("quarantine_reason") or "")
 
     def restore_runtime_state(self) -> Dict[str, Any]:
         with SEND_GATE, self._state_lock:

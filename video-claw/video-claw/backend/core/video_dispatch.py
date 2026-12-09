@@ -41,6 +41,8 @@ class CapacitySnapshot:
     profile_modes: Dict[str, Set[str]] = field(default_factory=dict)
     per_execution_limits: Dict[str, int] = field(default_factory=dict)
     execution_active: Dict[str, int] = field(default_factory=dict)
+    profile_active: Dict[str, int] = field(default_factory=dict)
+    owner_active: Dict[str, int] = field(default_factory=dict)
     global_limit: int = DEFAULT_GLOBAL_LIMIT
     active_global: int = 0
 
@@ -49,6 +51,8 @@ class CapacitySnapshot:
             return 0
         if job.mode not in self.profile_modes[job.profile_id]:
             return 0
+        # 生产快照里的 profile_slots 已是“合格成员数 - 已占实例”；
+        # consume() 继续递减它，保证同一 tick 内不会超发。
         slots = max(0, int(self.profile_slots.get(job.profile_id, 0)))
         global_left = max(0, int(self.global_limit) - int(self.active_global))
         limit = int(

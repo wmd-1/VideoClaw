@@ -26,7 +26,11 @@ from core.video_generation_service import BatchHandle, VideoGenerationService
 from core.video_pool_config import compute_revision
 from core.video_qualification import build_qualification_evidence
 from db import database
-from db.repositories.video_dispatch import QuarantineReleaseConflict, VideoDispatchRepo
+from db.repositories.video_dispatch import (
+    DispatchConflict,
+    QuarantineReleaseConflict,
+    VideoDispatchRepo,
+)
 from models.custom_video import CustomVideoClient
 
 BOOT = "boot-test"
@@ -1315,6 +1319,21 @@ def test_queue_timeout_and_pool_offline_fail_without_post():
     assert offline_service._repo.list_active_attempts() == []
 
 
+def test_request_cancel_source_persists_only_non_terminal_jobs():
+    _data, service = _two_slot_setup()
+    result = _enqueue(
+        service, items=2, batch_id="cancel-source", snapshot=_snapshot(["i1"])
+    )
+    first, second = result.jobs
+    service._repo.set_job_state(
+        job_id=first["job_id"], state="succeeded", expected_states=("queued",)
+    )
+
+    assert service.request_cancel_source("workflow", "cancel-source") == 1
+    assert service._repo.get_job(second["job_id"])["cancel_requested"] is True
+    assert service._repo.get_job(first["job_id"])["cancel_requested"] is False
+
+
 def test_cancel_queued_job_never_posts():
     _data, service = _two_slot_setup()
     result = _enqueue(service, items=1, snapshot=_snapshot(["i1"]))
@@ -2554,6 +2573,206 @@ def test_capacity_snapshot_counts_active_by_execution_not_batch():
     assert capacity.execution_active["exec-shared"] == 2
     assert capacity.per_execution_limits["exec-shared"] == 2
     assert capacity.free_for(service._capacity_job(queued[0])) == 0
+
+
+def test_cancel_unknown_with_remote_id_sends_transport_cancel():
+    data, service = _two_slot_setup()
+    result = _enqueue(service, items=1, batch_id="cancel-unknown")
+    job_id = result.jobs[0]["job_id"]
+    remote = FakeRemote()
+    assert service.dispatch_once(remote.factory).posts == 1
+    attempt = service._repo.latest_attempt(job_id)
+    service._repo.mark_attempt_unknown(
+        attempt_id=str(attempt["attempt_id"]), reason="poll_unknown"
+    )
+    assert service.job_quarantine_reason(job_id) == ""
+    service.cancel_job(job_id, transport_factory=remote.factory)
+    assert remote.cancel_calls
+    assert service._repo.get_job(job_id)["state"] == "reconciling"
+
+
+def test_job_quarantine_reason_and_backoff_polling():
+    clock = Clock()
+    data = _pool_data(
+        instances=[_instance("i1", "gpu-1")],
+        profiles=[_profile("p1", ["i1"])],
+    )
+    service = _service(data, clock=clock)
+    _qualify(service._repo, data)
+    result = _enqueue(service, items=1, batch_id="quarantine-backoff")
+    job_id = result.jobs[0]["job_id"]
+    remote = FakeRemote()
+    assert service.dispatch_once(remote.factory).posts == 1
+    attempt = service._repo.latest_attempt(job_id)
+    service._repo.quarantine_slot(
+        resource_key="gpu-1", reason="engine_drain_unconfirmed"
+    )
+    assert service.job_quarantine_reason(job_id) == "engine_drain_unconfirmed"
+
+    polls_before = len(remote.poll_calls)
+    service.reconcile_once(remote.factory)
+    assert len(remote.poll_calls) == polls_before + 1  # 首次发现立即核对一次
+    service.reconcile_once(remote.factory)
+    assert len(remote.poll_calls) == polls_before + 1  # 退避期内不重复 poll
+    clock.value += 1.1
+    service.reconcile_once(remote.factory)
+    assert len(remote.poll_calls) == polls_before + 2
+
+
+def test_three_slots_ten_owners_rotate_without_first_owner_refill():
+    data = _pool_data(
+        instances=[
+            _instance("i1", "gpu-1"),
+            _instance("i2", "gpu-2"),
+            _instance("i3", "gpu-3"),
+        ],
+        profiles=[_profile("p1", ["i1", "i2", "i3"])],
+        max_running=8,
+    )
+    service = _service(data)
+    _qualify(service._repo, data)
+    for index in range(10):
+        _enqueue(
+            service, owner=f"u{index}", batch_id=f"b-{index}", items=4,
+            snapshot=_snapshot(["i1", "i2", "i3"], cap=8),
+        )
+    remote = FakeRemote()
+    assert service.dispatch_once(remote.factory).submitted == 3
+    first = [service._repo.get_job(call["job_id"])["owner"] for call in remote.submit_calls]
+    assert first == ["u0", "u1", "u2"]
+    queued = service._repo.list_queued()
+    capacity = service.capacity_snapshot(service.runtime(), queued)
+    assert capacity.free_for(service._capacity_job(queued[0])) == 0
+
+    remote.poll_state = "success"
+    service.reconcile_once(remote.factory)
+    seen = len(remote.submit_calls)
+    assert service.dispatch_once(remote.factory).submitted == 3
+    second = [
+        service._repo.get_job(call["job_id"])["owner"]
+        for call in remote.submit_calls[seen:]
+    ]
+    assert second == ["u3", "u4", "u5"]
+
+
+def test_dynamic_cap_two_owners_and_single_owner_full_slots():
+    data = _pool_data(
+        instances=[
+            _instance("i1", "gpu-1"),
+            _instance("i2", "gpu-2"),
+            _instance("i3", "gpu-3"),
+        ],
+        profiles=[_profile("p1", ["i1", "i2", "i3"])],
+        max_running=8,
+    )
+    service = _service(data)
+    _qualify(service._repo, data)
+    _enqueue(service, owner="a", batch_id="a-b", items=3,
+             snapshot=_snapshot(["i1", "i2", "i3"], cap=8))
+    _enqueue(service, owner="b", batch_id="b-b", items=3,
+             snapshot=_snapshot(["i1", "i2", "i3"], cap=8))
+    remote = FakeRemote()
+    assert service.dispatch_once(remote.factory).submitted == 3
+    owners = [service._repo.get_job(call["job_id"])["owner"] for call in remote.submit_calls]
+    assert owners.count("a") == 2
+    assert owners.count("b") == 1
+
+    _truncate()
+    solo = _service(data)
+    _qualify(solo._repo, data)
+    _enqueue(solo, owner="solo", batch_id="solo-b", items=4,
+             snapshot=_snapshot(["i1", "i2", "i3"], cap=8))
+    solo_remote = FakeRemote()
+    assert solo.dispatch_once(solo_remote.factory).submitted == 3
+
+
+def test_duplicate_inflight_segment_rejected_but_successful_version_allows_retry():
+    data = _pool_data(
+        instances=[_instance("i1", "gpu-1")],
+        profiles=[_profile("p1", ["i1"])],
+    )
+    service = _service(data)
+    _qualify(service._repo, data)
+
+    def job(batch):
+        return {
+            "request_key": batch,
+            "item_id": "seg_01_01",
+            "source_kind": "workflow",
+            "source_id": "session-dup",
+            "execution_id": f"exec-{batch}",
+            "dispatch_mode": "auto",
+            "profile_id": "p1",
+            "profile_revision": 1,
+            "snapshot_json": _snapshot(["i1"]),
+        }
+
+    first = service.enqueue_batch(
+        owner="dup", batch_id="b1", jobs=[job("b1")],
+        queue_timeout_seconds=3600, max_queued_jobs=1000,
+    )
+    with pytest.raises(DispatchConflict):
+        service.enqueue_batch(
+            owner="dup", batch_id="b2", jobs=[job("b2")],
+            queue_timeout_seconds=3600, max_queued_jobs=1000,
+        )
+
+    service._repo.set_job_state(
+        job_id=str(first.jobs[0]["job_id"]), state="succeeded",
+        expected_states=("queued",),
+    )
+    service.enqueue_batch(
+        owner="dup", batch_id="b3", jobs=[job("b3")],
+        queue_timeout_seconds=3600, max_queued_jobs=1000,
+    )
+
+
+def test_seventeen_segments_three_slots_only_timeout_after_queue_deadline():
+    data = _pool_data(
+        instances=[
+            _instance("i1", "gpu-1"),
+            _instance("i2", "gpu-2"),
+            _instance("i3", "gpu-3"),
+        ],
+        profiles=[_profile("p1", ["i1", "i2", "i3"])],
+        max_running=8,
+    )
+    service = _service(data)
+    _qualify(service._repo, data)
+    result = _enqueue(
+        service,
+        owner="u0",
+        batch_id="b-17",
+        items=17,
+        snapshot=_snapshot(["i1", "i2", "i3"], cap=8),
+    )
+    remote = FakeRemote()
+    assert service.dispatch_once(remote.factory).submitted == 3
+    queued = service._repo.list_queued()
+    assert len(queued) == 14
+
+    # 期限未到：剩 14 段继续排队，不因 3 个物理槽而提前失败。
+    report = service.dispatch_once(remote.factory)
+    assert report.submitted == 0
+    assert report.failed == 0
+    assert service._repo.count_queued() == 14
+
+    with database.get_pool().connection() as conn:
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE video_dispatch_jobs SET queue_deadline_at = 1 "
+                    "WHERE job_id = ANY(%s)",
+                    ([job["job_id"] for job in queued],),
+                )
+    report = service.dispatch_once(remote.factory)
+    assert sum(1 for event in report.events if event["kind"] == "failed") == 14
+    failed = [
+        job for job in (service._repo.get_job(row["job_id"]) for row in result.jobs)
+        if job["state"] == "failed"
+    ]
+    assert len(failed) == 14
+    assert all(job["error_json"]["error_code"] == "queue_timeout" for job in failed)
 
 
 def test_pending_poll_while_unknown_does_not_log_fake_running(caplog):
