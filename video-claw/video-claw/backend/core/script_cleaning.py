@@ -32,7 +32,7 @@ from core.script_import import (
 OVERLAY_KINDS = {"subtitle", "sfx", "effect", "transition"}
 
 _META_LABELS = (
-    "剧本标题", "标题", "片长", "总时长", "视频时长", "时长", "视频基调", "基调",
+    "剧本标题", "标题", "片名", "片长", "总时长", "视频时长", "时长", "视频基调", "基调",
     "风格", "类型", "旁白语速", "配音要求", "字幕要求", "画面要求",
     "Duration", "Runtime", "Title",
 )
@@ -43,7 +43,9 @@ _META_LABEL_RE = re.compile(
 _BODY_LABEL_RE = re.compile(
     r"^\s*[\[【（(]?\s*(?:剧本正文|正文|对话|画面描述|场景|内容)\s*[\]】）)]?\s*[:：]?\s*$"
 )
-_PRODUCTION_HINT_RE = re.compile(r"^\s*(?:此处|这里)(?:生成|插入|省略|添加|留白)")
+_PRODUCTION_HINT_RE = re.compile(
+    r"^\s*(?:(?:此处|这里)(?:生成|插入|省略|添加|留白)|(?:拍摄提醒|拍摄提示|导演提示|制作提示)\s*[:：])"
+)
 _DIVIDER_RE = re.compile(r"^\s*(?:[-—_=*]{3,}|·{3,})\s*$")
 _DOC_TITLE_TAIL_RE = re.compile(r"(?:短片|短视频|微电影|宣传片|剧本|脚本)\s*$")
 _TAIL_ADVICE_HEAD_RE = re.compile(
@@ -76,7 +78,11 @@ _OVERLAY_KIND_MAP = {
     "特效": "effect", "转场": "transition",
 }
 
-_SCENE_DESC_RE = re.compile(r"^\s*(?:\*\*)?(?:特写|近景|中景|全景|空镜|镜头|画面)(?:\*\*)?\s*[:：]")
+# 画面描述行：「画面：…」「镜头：…」「【画面描述】…」「画面描述：…」都是剧本对画面的要求
+_SCENE_DESC_RE = re.compile(
+    r"^\s*(?:\*\*)?(?:(?:画面|场景|环境|动作)描述|特写|近景|中景|全景|空镜|镜头|画面)(?:\*\*)?\s*[:：]"
+    r"|^\s*(?:\*\*)?[【\[]\s*(?:画面|场景|环境)描述\s*[】\]]"
+)
 # 行内含「（画面开场）/（画面尾声）/（空镜）」的纯画面行（如「1. **（画面开场）** …」）
 _SCENE_BEAT_RE = re.compile(r"[（(]\s*(?:画面开场|画面尾声|空镜|纯画面)\s*[）)]")
 _BRACKET_SCENE_RE = script_import._BRACKET_SCENE_RE
@@ -93,6 +99,11 @@ _ISOLATED_SPEAKER_RE = re.compile(
     r"^\s*(?:\*\*)?(?P<name>[^:：\n]{1,24}?)(?:\*\*)?\s*(?:[（(][^）)]{0,40}[）)])?\s*[:：]\s*(?:\*\*)?\s*$"
 )
 _TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?[\s:\-|—]+\|?\s*$")
+# 剧本自带的镜头标题（如「【0—4秒｜中景】」「[4-9s | 双人镜头]」）：时间是这一段的参考时长，
+# 分隔符后是对镜头的要求。这类行是剧本的分镜设计，保留并锁定，不交给模型裁决。
+_SHOT_HEADING_RE = re.compile(
+    r"^\s*[【\[]\s*(\d+)\s*(?:s|S|秒)?\s*[—\-–~至到]\s*(\d+)\s*(?:s|S|秒)?\s*[|｜/、]\s*([^】\]]{1,30}?)\s*[】\]]\s*$"
+)
 
 
 @dataclass
@@ -452,6 +463,19 @@ def clean_script(raw_text: str) -> CleaningResult:
             result.removed(line_no, stripped, "meta", "元信息行")
             continue
 
+        # 剧本自带的镜头标题：保留并锁定，时间范围与镜头要求由分镜读取。
+        shot_heading = _SHOT_HEADING_RE.match(stripped)
+        if shot_heading:
+            heading_start, heading_end = int(shot_heading.group(1)), int(shot_heading.group(2))
+            heading_info: Dict[str, Any] = {"kind": "shot_heading"}
+            shot_hint = shot_heading.group(3).strip()
+            if shot_hint:
+                heading_info["shot_hint"] = shot_hint
+            if heading_end > heading_start:
+                heading_info["timecode"] = heading_end - heading_start
+            result.keep(stripped, heading_info, source_lines=(line_no,))
+            continue
+
         # 正文标签与制作提示。
         if _BODY_LABEL_RE.match(judge):
             result.removed(line_no, stripped, "label", "正文标签")
@@ -559,14 +583,40 @@ def _strip_end_marker(text: str) -> str:
 
 _MODEL_KINDS = {"dialogue", "narration", "action", "caption", "ui_text", "non_content"}
 _OVERLAY_MODEL_KINDS = {"caption", "ui_text"}
+# 模型判为「非正文」的行还要过一道规则：只有带短标签、很短、或以说明性词语开头的行才允许删除。
+# 没有标签的完整句子是剧情内容（动作、画面），模型误判时不得删除。
+_NOTE_LINE_RE = re.compile(
+    r"^\s*(?:\*\*)?(?:注|备注|说明|提示|提醒|建议|总结|以上|以下|希望|如需|如果需要|这个剧本|本剧本|温馨提示|导演|拍摄)"
+)
+_LABEL_PREFIX_RE = re.compile(r"^\s*(?:\*\*)?[^：:\s，,。！？]{1,10}(?:\*\*)?\s*[：]")
+# 剧情标签：带这些标签的行是剧本对画面、声音或台词的要求，模型判为非正文时一律不删除。
+_STORY_LABEL_RE = re.compile(
+    r"^\s*(?:\*\*)?[【\[]?\s*(?:画面描述|画面|场景描述|镜头描述|镜头|动作|台词|独白|旁白|画外音"
+    r"|特写|近景|中景|全景|空镜|字幕叠加|字幕|音效|音乐|BGM|特效|转场)\s*(?:[（(][^）)]{0,20}[）)])?\s*(?:[:：]|[】\]])",
+    re.IGNORECASE,
+)
+
+
+def _non_content_allowed(text: str) -> bool:
+    value = str(text or "")
+    if _STORY_LABEL_RE.match(value):
+        return False
+    visible = re.sub(r"\s+", "", value)
+    if len(visible) <= 15:
+        return True
+    return bool(_NOTE_LINE_RE.match(value) or _LABEL_PREFIX_RE.match(value))
+
+
+# 逐字覆盖比对时忽略的字符：模型常去掉或改写台词引号，引号差异不应导致裁决被拒。
+_COVER_IGNORED_RE = re.compile(r"[\s“”‘’\"'「」『』]+")
 
 
 def _norm(text: str) -> str:
-    return re.sub(r"\s+", "", str(text or ""))
+    return _COVER_IGNORED_RE.sub("", str(text or ""))
 
 
 def _covers_line(line: str, spoken: str, action: str) -> bool:
-    """台词与动作必须是原行逐字片段，且拼接后覆盖整行（忽略空白）。"""
+    """台词与动作必须是原行逐字片段，且拼接后覆盖整行（忽略空白与引号）。"""
     target = _norm(line)
     spoken_norm, action_norm = _norm(spoken), _norm(action)
     if spoken_norm and spoken_norm not in target:
@@ -622,10 +672,16 @@ def apply_model_decisions(result: CleaningResult, decisions: Iterable[dict]) -> 
         if kind not in _MODEL_KINDS:
             rejected.append({"line": position, "reason": "bad_kind"})
             continue
-        locked_kind = info.get("kind") in ("heading", "subtitle", "sfx", "effect", "transition", "placeholder", "scene_desc")
+        locked_kind = info.get("kind") in (
+                "heading", "subtitle", "sfx", "effect", "transition", "placeholder", "scene_desc", "shot_heading",
+            )
         if kind == "non_content":
             if locked_kind or info.get("timecode") is not None:
                 rejected.append({"line": position, "reason": "locked_or_timecode"})
+                continue
+            if not _non_content_allowed(result.clean_lines[position]):
+                # 没有标签的完整句子是剧情内容：模型误判为非正文时不删除，保留为正文。
+                rejected.append({"line": position, "reason": "non_content_not_allowed"})
                 continue
             non_content.append(position)
             continue

@@ -1179,8 +1179,11 @@ class ScriptWriterAgent(AgentInterface):
                 # caption（字幕/音效类裁决）与 ui_text（屏幕界面文字）都不参与计时。
                 item["type"] = "subtitle" if info["kind"] == "caption" else info["kind"]
                 item["overlay"] = True
-            elif info.get("kind") in ("scene_desc", "heading", "placeholder"):
+            elif info.get("kind") in ("scene_desc", "heading", "placeholder", "shot_heading"):
                 item["type"] = info["kind"]
+                if info["kind"] == "shot_heading" and info.get("shot_hint"):
+                    # 剧本自带的镜头标题：时间范围与镜头要求交给分镜读取。
+                    item["shot_hint"] = info["shot_hint"]
             item["kind"] = info.get("kind")
             if info.get("timecode") is not None:
                 item["timecode"] = int(info["timecode"])

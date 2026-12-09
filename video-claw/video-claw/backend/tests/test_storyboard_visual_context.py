@@ -1,0 +1,333 @@
+# -*- coding: utf-8 -*-
+"""分镜不得丢失剧本画面（openspec: storyboard-duration-policy / script-duration-estimate）。
+
+剧本里不单独成单元的行（画面描述、字幕/音效等叠加层、剧本自带的镜头标题）必须交给分镜设计，
+并保证写进镜头描述；是否带「画面：」等前缀、是否有行标注都不影响。
+"""
+import asyncio
+import json
+
+from core import script_cleaning
+from core.script_cleaning import _covers_line
+from core.agents.storyboard_agent import StoryboardAgent as SB
+
+VISUAL = "老板在收银台清点订单，旁边摆着烤箱采购报价单。"
+CHARACTERS = [{"name": "老板"}, {"name": "客户经理"}]
+
+
+def _annotate(lines, annotations=None):
+    return SB._annotate_episode_script(
+        "\n".join(lines), CHARACTERS, [], annotations=annotations,
+        scene_spans=[], line_offset=0, baseline_line_count=len(lines),
+    )[1]
+
+
+def _plan(units):
+    return {
+        "segment_number": 1, "location": "面包店收银台", "characters": ["老板"],
+        "scene_context": "", "scene_time": "", "scene_space": "内",
+        "total_duration": 5, "items": SB._scene_item_payload(units),
+    }
+
+
+def _design(unit, content):
+    raw_design = {"shots": [{
+        "unit_id": unit["unit_id"], "source_text": unit["source_text"],
+        "shot_type": "中景", "duration": 4, "content": content,
+    }]}
+    return SB._normalize_segment_design(1, _plan([unit]), raw_design)
+
+
+def test_visual_line_is_attached_to_next_unit():
+    units = _annotate(
+        [f"画面：{VISUAL}", "老板：“订单越来越多，真想再添一台烤箱。”"],
+        [{"line": 0, "type": "scene_desc"}, {"line": 1, "type": "dialogue", "speaker": "老板"}],
+    )
+    # 画面行不单独成镜头：它与台词同步呈现，文字挂在台词单元上
+    assert len(units) == 1
+    assert units[0]["visual_context"] == VISUAL
+    assert units[0]["is_dialogue"] is True
+
+
+def test_visual_line_without_label_prefix_or_annotations_is_still_attached():
+    # 「【画面描述】」写法，以及没有行标注的生成剧本/手改正文，同样要交给分镜
+    bracketed = _annotate(
+        ["【画面描述】 小李回到工位坐下，把录音文件上传。", "小李：“帮我生成会议纪要。”"],
+        [{"line": 0, "type": "scene_desc"}, {"line": 1, "type": "dialogue", "speaker": "小李"}],
+    )
+    assert bracketed[0]["visual_context"] == "小李回到工位坐下，把录音文件上传。"
+    unannotated = _annotate(["画面：老板翻看贷款介绍页。", "老板：“那要准备什么材料？”"])
+    assert [unit["visual_context"] for unit in unannotated] == ["老板翻看贷款介绍页。"]
+
+
+def test_trailing_visual_line_is_attached_to_previous_unit():
+    long_visual = "老板点头，把产品资料放在订单本旁边，又转身取下一盘面包摆在柜台最显眼的位置。"
+    units = _annotate(
+        ["旁白：“小微经营贷，支持小生意稳步成长。”", f"画面：{long_visual}"],
+        [{"line": 0, "type": "narration"}, {"line": 1, "type": "scene_desc"}],
+    )
+    assert len(units) == 1
+    assert long_visual in units[0]["visual_context"]
+    # 画面比台词长时取较大者，不额外增加一个镜头
+    assert units[0]["duration"] >= 4
+
+
+def test_overlays_are_attached_and_written_into_shot():
+    caption = "“贷款需审核，额度以实际审批为准。”"
+    units = _annotate(
+        ["老板：“那要准备什么材料？”", f"字幕：{caption}", "音效：柔和吉他"],
+        [{"line": 0, "type": "dialogue", "speaker": "老板"},
+         {"line": 1, "type": "subtitle"}, {"line": 2, "type": "sfx"}],
+    )
+    assert [(o["label"], o["text"]) for o in units[0]["overlays"]] == [("字幕", caption), ("音效", "柔和吉他")]
+    source = units[0]["source_text"]
+    segment = _design(units[0], f"中景，平视机位，人物开口：{source}")
+    SB._ensure_item_requirements_in_shots(_plan(units)["items"], segment["shots"])
+    content = segment["shots"][0]["content"]
+    assert content.startswith(f"中景，平视机位，人物开口：{source}")
+    assert f"字幕：{caption}" in content
+    assert "音效：柔和吉他" in content
+
+
+def test_missing_visual_is_appended_but_paraphrased_visual_is_not():
+    units = _annotate(
+        [f"画面：{VISUAL}", "老板：“订单越来越多。”"],
+        [{"line": 0, "type": "scene_desc"}, {"line": 1, "type": "dialogue", "speaker": "老板"}],
+    )
+    unit = units[0]
+    items = _plan(units)["items"]
+    source = unit["source_text"]
+
+    # 模型完全没有写画面：系统把画面要求补进该单元的第一个镜头
+    segment = _design(unit, f"中景，平视机位，人物开口：{source}")
+    SB._ensure_item_requirements_in_shots(items, segment["shots"])
+    assert f"画面：{VISUAL}" in segment["shots"][0]["content"]
+
+    # 模型已经写出画面（措辞略有改动、两句都写到）：不重复追加
+    written = f"中景，老板正在收银台清点订单，旁边摆着烤箱采购报价单，开口说：{source}"
+    segment = _design(unit, written)
+    SB._ensure_item_requirements_in_shots(items, segment["shots"])
+    assert segment["shots"][0]["content"] == written
+
+    # 模型只写了第一句：只补缺失的第二句
+    partial = f"中景，老板在收银台清点订单，开口说：{source}"
+    segment = _design(unit, partial)
+    SB._ensure_item_requirements_in_shots(items, segment["shots"])
+    content = segment["shots"][0]["content"]
+    assert "画面：旁边摆着烤箱采购报价单" in content
+    assert content.count("清点订单") == 1
+
+
+def test_missing_key_prop_is_appended_even_when_most_of_the_clause_is_written():
+    # 模型写出了大意，但漏掉了关键道具「烤箱」：仍然要补写，不能因为大部分字都对就算已写
+    units = _annotate(
+        [f"画面：{VISUAL}", "老板：“订单越来越多。”"],
+        [{"line": 0, "type": "scene_desc"}, {"line": 1, "type": "dialogue", "speaker": "老板"}],
+    )
+    unit = units[0]
+    items = _plan(units)["items"]
+    partial = f"中景，老板正在收银台清点订单，旁边摆着采购报价单，开口说：{unit['source_text']}"
+    segment = _design(unit, partial)
+    SB._ensure_item_requirements_in_shots(items, segment["shots"])
+    content = segment["shots"][0]["content"]
+    assert "画面：旁边摆着烤箱采购报价单。" in content
+    # 第一句已经写到（只是多了「正在」），不重复补
+    assert content.count("清点订单") == 1
+
+
+def test_block_time_covers_every_unit_of_the_heading():
+    units = _annotate(["【0—9秒｜中景】", "老板：“第一句话。”", "客户经理：“第二句话。”", "老板：“第三句话。”"])
+    assert [unit["block_timecode"] for unit in units] == [9, 9, 9]
+    assert sum(unit["duration"] for unit in units) == 6
+    SB._apply_block_timecodes(units)
+    # 整段补到标题给出的 9 秒，而不是只把第一句拉长
+    assert sum(unit["duration"] for unit in units) == 9
+    assert units[0]["duration"] == 2
+
+
+def test_block_time_covers_every_chunk_of_a_long_line():
+    action = "老板" + "拿起订单本一页一页翻看，又把报价单摊开摆在收银台上，" * 6 + "用手指在几行数字之间来回比对。"
+    units = _annotate(["【0—9秒｜中景】", action])
+    assert len(units) > 1
+    assert {unit["block_timecode"] for unit in units} == {9}
+    before = sum(unit["duration"] for unit in units)
+    SB._apply_block_timecodes(units)
+    assert before < sum(unit["duration"] for unit in units) == 9
+    # 不会只把第一个分片单独拉长到整段时间
+    assert max(unit["duration"] for unit in units) < 9
+
+
+def test_model_cannot_delete_plain_action_sentence_as_non_content():
+    # 没有标签的完整句子是剧情内容：清洗模型误判为非正文时不得删除
+    action = "老板在收银台清点订单，旁边摆着烤箱采购报价单，眉头微微皱起。"
+    result = script_cleaning.clean_script(action)
+    applied = script_cleaning.apply_model_decisions(result, [{"line": 0, "kind": "non_content"}])
+    assert applied["applied"] is False or applied.get("removed", 0) == 0
+    assert action in result.clean_lines
+
+
+def test_model_cannot_delete_story_labelled_lines():
+    # 「画面：…」「画面描述：…」是剧本对画面的要求：即使很短，模型判为非正文时也不删除
+    for visual in (
+        "画面：老板在收银台清点订单，旁边摆着烤箱采购报价单。",
+        "画面描述：银行客户经理在收银台前介绍产品资料。",
+        "画面：老板点头。",
+        "动作：老周推着自行车拐进弄堂。",
+    ):
+        assert script_cleaning._non_content_allowed(visual) is False
+    # 「画面描述：…」在规则层就按画面描述处理，不交给模型决定去留
+    result = script_cleaning.clean_script("画面描述：银行客户经理在收银台前介绍产品资料。")
+    assert result.line_info[0]["kind"] == "scene_desc"
+    applied = script_cleaning.apply_model_decisions(result, [{"line": 0, "kind": "non_content"}])
+    assert applied["applied"] is False or applied.get("removed", 0) == 0
+    assert "画面描述：" in result.clean_lines[0]
+
+
+def test_bracketed_visual_description_is_scene_description():
+    # 「【画面描述】 …」同样是画面描述：挂到相邻台词上，而不是单独成一个镜头
+    units = _annotate(
+        ["【画面描述】 周一早上，支行办公室，桌上摊着厚厚的文件。", "小陈：“这家企业材料这么多。”"],
+        [{"line": 0, "type": "scene_desc"}, {"line": 1, "type": "dialogue", "speaker": "小陈"}],
+    )
+    assert len(units) == 1
+    assert units[0]["visual_context"] == "周一早上，支行办公室，桌上摊着厚厚的文件。"
+
+
+def test_paraphrase_with_long_insertions_is_not_treated_as_written():
+    # 字都出现但中间插入了别的词（「烤面包箱子里采购的报价单」），语义已经不同：仍然补写
+    clause = "烤箱采购报价单"
+    content = SB._compact_requirement("画面上是烤面包箱子里采购的报价单。")
+    assert SB._clause_covered(clause, [content]) is False
+    # 只多一个「正在」仍算已写出
+    assert SB._clause_covered("老板在收银台清点订单", [SB._compact_requirement("老板正在收银台清点订单")])
+
+
+def test_model_can_still_delete_labelled_non_content():
+    note = "出品方：某某银行某某支行普惠金融部，仅供内部培训使用，请勿对外传播。"
+    result = script_cleaning.clean_script(note + "\n老板：“你好。”")
+    applied = script_cleaning.apply_model_decisions(result, [
+        {"line": 0, "kind": "non_content"},
+        {"line": 1, "kind": "dialogue", "speaker": "老板", "spoken_text": "你好。", "action_text": "老板：", "duration": 2},
+    ])
+    assert applied["applied"] is True and applied["removed"] == 1
+    assert "出品方" not in "\n".join(result.clean_lines)
+
+
+def test_design_prompt_carries_visual_requirements():
+    units = _annotate(
+        [f"画面：{VISUAL}", "老板：“订单越来越多。”"],
+        [{"line": 0, "type": "scene_desc"}, {"line": 1, "type": "dialogue", "speaker": "老板"}],
+    )
+    prompt = SB()._build_segment_design_prompt(1, "第1集", _plan(units), "realistic")
+    assert "清点订单" in prompt
+    assert "visual_context" in prompt
+
+
+def test_shot_heading_is_kept_locked_and_parsed():
+    text = "【0—4秒｜中景】\n画面：老板翻看贷款介绍页。\n老板：“那要准备什么材料？”"
+    result = script_cleaning.clean_script(text)
+    infos = [result.line_info[position] for position in sorted(result.line_info)]
+    assert infos[0]["kind"] == "shot_heading"
+    assert infos[0]["timecode"] == 4
+    assert infos[0]["shot_hint"] == "中景"
+    # 剧本自带的镜头标题是分镜设计：模型不能把它判成非正文删掉
+    applied = script_cleaning.apply_model_decisions(result, [{"line": 0, "kind": "non_content"}])
+    assert applied["applied"] is False or applied.get("removed", 0) == 0
+    assert "【0—4秒｜中景】" in result.clean_lines
+    # 不带「秒」、用半角括号的写法同样识别
+    variant = script_cleaning.clean_script("[4-9s | 双人镜头]\n客户经理：“可以了解经营贷款。”")
+    first = variant.line_info[sorted(variant.line_info)[0]]
+    assert (first["timecode"], first["shot_hint"]) == (5, "双人镜头")
+
+
+def test_shot_heading_sets_shot_hint_and_block_time():
+    # 没有行标注的正文（生成剧本/手改正文）同样识别镜头标题
+    units = _annotate(["【4—9秒｜双人镜头】", "画面：老板翻看贷款介绍页。", "老板：“那要准备什么材料？”"])
+    assert units[0]["shot_hint"] == "双人镜头"
+    assert units[0]["block_timecode"] == 5
+    assert units[0]["duration"] == 3
+    # 剧本给这一段的时间是 5 秒，而台词只有 3 秒：差额补到这一段
+    SB._apply_block_timecodes(units)
+    assert units[0]["duration"] == 5
+
+
+def test_block_timecode_never_shortens_content():
+    units = _annotate([
+        "【9—15秒｜近景】", "老板：“那要准备什么材料？”",
+        "客户经理：“先看经营情况，再按银行要求提交资料，材料齐全后一般几个工作日就能完成审批。”",
+    ])
+    before = [unit["duration"] for unit in units]
+    assert [unit["shot_hint"] for unit in units] == ["近景", ""]
+    assert sum(before) > 6
+    SB._apply_block_timecodes(units)
+    assert [unit["duration"] for unit in units] == before
+
+
+def test_model_decision_cover_check_ignores_quotes():
+    line = "老板：“订单越来越多，真想再添一台烤箱。”"
+    assert _covers_line(line, "订单越来越多，真想再添一台烤箱。", "老板：")
+    assert not _covers_line(line, "改写过的台词", "")
+    result = script_cleaning.clean_script(line)
+    applied = script_cleaning.apply_model_decisions(result, [{
+        "line": 0, "kind": "dialogue", "speaker": "老板",
+        "spoken_text": "订单越来越多，真想再添一台烤箱。", "action_text": "老板：", "duration": 4,
+    }])
+    assert applied["applied"] is True and applied["accepted"] == 1
+    assert result.line_info[0]["spoken_text"] == "订单越来越多，真想再添一台烤箱。"
+
+
+REAL_SCRIPT = "\n".join([
+    "片名：《面包店的第二台烤箱》",
+    "时长：约20秒",
+    "【0—4秒｜中景】",
+    "画面：老板在收银台清点订单，旁边摆着烤箱采购报价单。",
+    "老板：“订单越来越多，真想再添一台烤箱。”",
+    "【4—9秒｜双人镜头】",
+    "画面：银行客户经理在收银台前介绍产品资料。",
+    "客户经理：“经营周转有需要，可以了解小微企业经营贷款。”",
+    "旁白：“小微经营贷，支持小生意稳步成长。”",
+    "字幕：“贷款需审核。”",
+])
+
+
+def test_real_import_pipeline_hands_every_visual_line_to_storyboard(monkeypatch):
+    """走真实导入管线（模型打桩）：每一行画面要求与叠加层都能在分镜单元上找到。"""
+    import models.llm_client as llm_client
+    from core.agents.script_agent import ScriptWriterAgent
+    from models.file_reader import FileReader
+
+    agent = ScriptWriterAgent()
+    meta_reply = json.dumps({
+        "title": "面包店的第二台烤箱", "logline": "", "genre": [], "mood": "", "film_type": "介绍",
+        "subject_mode": "人物故事",
+        "characters": [{"name": "面包店老板"}, {"name": "银行客户经理"}], "settings": [],
+    }, ensure_ascii=False)
+
+    def fake_query(llm, prompt, *args):
+        return "[]" if "剧本清洗与时长估算助手" in prompt else meta_reply
+
+    monkeypatch.setattr(agent, "_resolve_uploaded_document", lambda path, owner: "/tmp/probe.txt")
+    monkeypatch.setattr(FileReader, "extract_text", staticmethod(lambda path: REAL_SCRIPT))
+    monkeypatch.setattr(llm_client, "LLM", lambda: object())
+    monkeypatch.setattr(agent, "_cancellable_query", fake_query)
+    monkeypatch.setattr(agent, "_save_result", lambda *args, **kwargs: None)
+
+    artifact = asyncio.run(agent._run_import_script({
+        "session_id": "s-visual", "llm_model": "m1", "_session_owner": "alice",
+        "_session_meta": {"file_path": "probe.txt", "language": "zh"},
+    }))["payload"]
+
+    characters = [item for item in artifact["characters"] if isinstance(item, dict)]
+    _, units = SB._annotate_episode_script(
+        artifact["episodes"][0]["content"], characters, [],
+        annotations=artifact["line_annotations"], scene_spans=artifact["scene_spans"],
+        line_offset=0, baseline_line_count=len(artifact["meta"]["original_text"].split("\n")),
+    )
+    visuals = "\n".join(unit.get("visual_context") or "" for unit in units)
+    for expected in ("老板在收银台清点订单", "烤箱采购报价单", "介绍产品资料"):
+        assert expected in visuals
+    overlays = [overlay for unit in units for overlay in unit.get("overlays") or []]
+    assert any("贷款需审核" in overlay["text"] for overlay in overlays)
+    # 剧本自带的镜头标题保留下来，并把镜头要求挂到了后面的台词上
+    assert "【0—4秒｜中景】" in artifact["meta"]["original_text"]
+    assert [unit["shot_hint"] for unit in units if unit["shot_hint"]] == ["中景", "双人镜头"]

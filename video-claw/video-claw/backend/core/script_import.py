@@ -300,7 +300,10 @@ _META_LINE_RE = re.compile(
 _SUBTITLE_RE = re.compile(r"^\s*【\s*字幕叠加\s*】\s*(.*)$")
 _END_CARD_RE = re.compile(r"^\s*【\s*定帧\s*】\s*(.*)$")
 _PLACEHOLDER_RE = re.compile(r"^\s*[\[【（(]\s*[^\]】）)]{0,12}预留位\s*[\]】）)]")
-_SCENE_DESC_RE = re.compile(r"^\s*【\s*画面描述\s*】")
+# 画面描述行：「【画面描述】…」与「画面描述：…」「场景描述：…」都不是台词
+_SCENE_DESC_RE = re.compile(
+    r"^\s*(?:【\s*画面描述\s*】|(?:画面|场景|环境)描述\s*[:：])"
+)
 # 「[场景：李大海家中，客厅]」这类行内场景志不是动作/台词
 _BRACKET_SCENE_RE = re.compile(r"^\s*[\[【]\s*(?:场景|地点|时间|画面|镜头)\s*[:：]")
 _NARRATION_RE = re.compile(

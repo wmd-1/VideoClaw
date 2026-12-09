@@ -231,6 +231,19 @@ class StoryboardAgent(AgentInterface):
         "说明", "备注", "总结", "建议", "旁白", "背景", "道具", "服装", "化妆",
         "特写", "近景", "中景", "全景", "空镜", "动作", "台词",
     }
+    # 剧本自带的镜头标题（如「【0—4秒｜中景】」）：不单独成单元；时间范围作为其后续内容的参考时长，
+    # 分隔符后的内容是对镜头的要求，一并挂到其后的正文单元上。
+    _SHOT_HEADING_RE = re.compile(
+        r"^\s*[【\[]\s*(\d+)\s*(?:s|S|秒)?\s*[—\-–~至到]\s*(\d+)\s*(?:s|S|秒)?\s*[|｜/、]\s*([^】\]]{1,30}?)\s*[】\]]\s*$"
+    )
+    # 画面描述行行首可能带的标签；去掉标签后剩余文字是该时刻必须呈现的画面
+    _VISUAL_LABELS = ("画面描述", "画面", "镜头描述", "镜头", "场景", "特写", "近景", "中景", "全景", "空镜")
+    _OVERLAY_LABELS = ("字幕叠加", "字幕", "音效", "音乐", "BGM", "特效", "转场")
+    # 叠加层类型 → 写进镜头描述时使用的名称
+    _OVERLAY_LABEL_BY_TYPE = {
+        "subtitle": "字幕", "caption": "字幕", "sfx": "音效", "effect": "特效",
+        "transition": "转场", "ui_text": "屏幕文字",
+    }
 
     @staticmethod
     def _extract_json_array(text: str) -> Optional[List[dict]]:
@@ -507,6 +520,62 @@ class StoryboardAgent(AgentInterface):
         return 3 + len(visible) // 34 if visible else 0
 
     @classmethod
+    def _strip_context_label(cls, text: str, labels: Tuple[str, ...]) -> str:
+        """去掉「画面：」「【画面描述】」「[场景：…]」这类行首标签，只留内容本身。"""
+        value = str(text or "").strip()
+        bracket = re.match(r"^[\[【]\s*([^】\]]{1,8})\s*[:：]\s*(.+?)[\]】]\s*$", value)
+        if bracket and bracket.group(1).strip() in labels:
+            return bracket.group(2).strip()
+        value = re.sub(r"^[【\[]\s*[^】\]]{1,8}\s*[】\]]\s*", "", value)
+        for label in labels:
+            match = re.match(rf"^{re.escape(label)}\s*(?:[（(][^）)]{{0,20}}[）)])?\s*[:：]\s*", value)
+            if match:
+                value = value[match.end():]
+                break
+        return value.strip().strip("】]）)").strip()
+
+    @classmethod
+    def _queue_visual(cls, bucket: List[str], line: str) -> None:
+        """画面描述行不单独成单元：文字挂到相邻正文单元，作为该单元必须呈现的画面。"""
+        raw = str(line or "").strip()
+        # 「[地点：…]」「[时间：…]」只是场景信息，不作为画面要求写进镜头。
+        if re.match(r"^[\[【]\s*(?:地点|时间)\s*[:：]", raw):
+            return
+        text = raw.replace("**", "")
+        text = re.sub(r"^\d+\s*[.、]\s*", "", text)
+        text = re.sub(r"^[（(]\s*(?:画面开场|画面尾声|空镜|纯画面)\s*[）)]\s*", "", text)
+        text = cls._strip_context_label(text, cls._VISUAL_LABELS)
+        if text:
+            bucket.append(text)
+
+    @classmethod
+    def _queue_overlay(cls, bucket: List[dict], line: str, type_name: str = "") -> None:
+        """字幕/音效/特效等叠加层不单独成单元：挂到相邻正文单元，由镜头描述承载。"""
+        raw = str(line or "").strip()
+        head = re.sub(r"^[【\[]\s*", "", raw)
+        label = ""
+        for candidate in cls._OVERLAY_LABELS:
+            if head[:len(candidate)].upper() == candidate.upper():
+                label = "字幕" if candidate in ("字幕叠加", "字幕") else candidate
+                break
+        if not label:
+            label = cls._OVERLAY_LABEL_BY_TYPE.get(type_name, "")
+        if not label:
+            return
+        bucket.append({"label": label, "text": cls._strip_context_label(raw, cls._OVERLAY_LABELS)})
+
+    @staticmethod
+    def _attach_unit_context(unit: dict, visual: List[str], overlays: List[dict], shot_hint: str) -> None:
+        """把挂起的画面要求、叠加层与镜头要求并入一个正文单元。"""
+        if visual:
+            existing = str(unit.get("visual_context") or "").strip()
+            unit["visual_context"] = "；".join(part for part in [existing, *visual] if part)
+        if overlays:
+            unit["overlays"] = list(unit.get("overlays") or []) + [dict(item) for item in overlays]
+        if shot_hint and not unit.get("shot_hint"):
+            unit["shot_hint"] = shot_hint
+
+    @classmethod
     def _annotation_suggestion(cls, annotation: Optional[dict]) -> Optional[int]:
         """模型给出的行级时长建议；非数字/非正数视为无建议。"""
         if not isinstance(annotation, dict):
@@ -695,6 +764,26 @@ class StoryboardAgent(AgentInterface):
         current_scene_context = ""
         scene_characters: List[str] = []
         scene_key = 0
+        # 未单独成单元的剧本行（画面描述、字幕/音效等叠加层、剧本自带的镜头标题）不丢弃：
+        # 挂到相邻的正文单元上，交给分镜设计写进镜头。
+        pending_visual: List[str] = []
+        pending_overlays: List[dict] = []
+        pending_shot_hint = ""
+        block_timecode = 0
+        block_key = 0
+
+        def flush_pending_to_previous() -> None:
+            """场景结束或剧本结尾仍挂着画面要求时，并入上一个单元，不丢弃。"""
+            nonlocal pending_scene_duration, pending_shot_hint, block_timecode
+            if units and (pending_visual or pending_overlays or pending_scene_duration or pending_shot_hint):
+                cls._attach_unit_context(units[-1], pending_visual, pending_overlays, pending_shot_hint)
+                if pending_scene_duration:
+                    units[-1]["duration"] = max(int(units[-1].get("duration") or 0), pending_scene_duration)
+            pending_visual.clear()
+            pending_overlays.clear()
+            pending_scene_duration = 0
+            pending_shot_hint = ""
+            block_timecode = 0
 
         def append_unit_chunks(
             *, line: str, line_number: int, duration: int,
@@ -702,7 +791,7 @@ class StoryboardAgent(AgentInterface):
             unit_characters: List[str], is_entry: bool, split_as_speech: bool = True,
             timecode: int = 0, spoken_text: str = "",
         ) -> None:
-            nonlocal pending_scene_duration
+            nonlocal pending_scene_duration, pending_shot_hint
             fragments = cls._split_unit_text(line, split_as_speech)
             part_count = len(fragments)
             source_unit_id = f"SRC{line_number:04d}"
@@ -739,11 +828,8 @@ class StoryboardAgent(AgentInterface):
                     leftover -= add
             for part_index, fragment in enumerate(fragments, 1):
                 chunk_duration = chunk_durations[part_index - 1]
-                if part_index == 1 and pending_scene_duration:
-                    chunk_duration = max(chunk_duration, pending_scene_duration)
-                    pending_scene_duration = 0
                 unit_id = f"U{len(units) + 1:03d}"
-                units.append({
+                unit = {
                     "unit_id": unit_id,
                     "source_unit_id": source_unit_id,
                     "part_index": part_index,
@@ -769,7 +855,26 @@ class StoryboardAgent(AgentInterface):
                     "is_entry": is_entry and part_index == 1,
                     "timecode": int(timecode or 0),
                     "spoken_text": fragment if split_as_speech else spoken_text,
-                })
+                    # 未单独成单元的剧本行：画面要求、叠加层与镜头要求（由分镜设计写进镜头）
+                    "visual_context": "",
+                    "overlays": [],
+                    "shot_hint": "",
+                }
+                if part_index == 1:
+                    if pending_scene_duration:
+                        chunk_duration = max(chunk_duration, pending_scene_duration)
+                        pending_scene_duration = 0
+                    cls._attach_unit_context(unit, pending_visual, pending_overlays, pending_shot_hint)
+                    pending_visual.clear()
+                    pending_overlays.clear()
+                    pending_shot_hint = ""
+                if block_timecode:
+                    # 剧本自带镜头标题给出的时间段：作为这一段内容的参考时长。
+                    # 同一行的每个分片都属于这段时间，整段一起计算差额。
+                    unit["block_timecode"] = block_timecode
+                    unit["block_key"] = block_key
+                unit["duration"] = chunk_duration
+                units.append(unit)
                 annotated_lines.append(f"[{chunk_duration}秒][{unit_id}] {fragment}")
 
         for line_number, raw_line in enumerate(raw_lines, 1):
@@ -786,7 +891,7 @@ class StoryboardAgent(AgentInterface):
                     if span_setting and span_setting != current_location:
                         current_location = span_setting
                         scene_key += 1
-                        pending_scene_duration = 0
+                        flush_pending_to_previous()
                         scene_characters = cls._match_characters(line, character_names)
             if annotation and annotation.get("type") in {
                 "heading",
@@ -795,9 +900,12 @@ class StoryboardAgent(AgentInterface):
                 "subtitle",
                 "end_card",
             }:
+                if annotation.get("type") == "subtitle":
+                    # 字幕行不单独成单元，但必须交给分镜：挂到下一个正文单元，由镜头描述承载。
+                    cls._queue_overlay(pending_overlays, line, "subtitle")
                 if annotation.get("type") == "heading":
-                    # 场景标题即边界：上一场的画面描述停留不得泄漏到新场景
-                    pending_scene_duration = 0
+                    # 场景标题即边界：上一场挂着的画面要求并入上一场的最后一个单元，不得泄漏到新场景
+                    flush_pending_to_previous()
                     span = span_by_line.get(global_line) if use_annotations else None
                     # scene_spans 缺失或未覆盖该标题时，回退既有场景头解析
                     if not span:
@@ -826,18 +934,38 @@ class StoryboardAgent(AgentInterface):
             if cls._is_metadata_line(line) or cls._is_end_marker(line):
                 annotated_lines.append(line)
                 continue
-            # 无行标注的旧产物/手改正文：叠加层行也不能被当成台词单元。
+            # 剧本自带的镜头标题（「【0—4秒｜中景】」）：不单独成单元。时间范围作为其后续内容的
+            # 参考时长，分隔符后的镜头要求挂到其后的正文单元上。
+            heading_match = cls._SHOT_HEADING_RE.match(stripped)
+            if (annotation and annotation.get("type") == "shot_heading") or heading_match:
+                pending_shot_hint = str(
+                    (annotation or {}).get("shot_hint")
+                    or (heading_match.group(3).strip() if heading_match else "")
+                    or ""
+                )
+                try:
+                    heading_seconds = int((annotation or {}).get("timecode") or 0)
+                except (TypeError, ValueError):
+                    heading_seconds = 0
+                if not heading_seconds and heading_match:
+                    heading_seconds = max(0, int(heading_match.group(2)) - int(heading_match.group(1)))
+                if heading_seconds:
+                    block_timecode, block_key = heading_seconds, block_key + 1
+                annotated_lines.append(line)
+                continue
+            # 无行标注的旧产物/手改正文：叠加层行不能被当成台词单元，但要挂给下一个正文单元。
             if re.match(
                 r"^(?:字幕|字幕叠加|音效|音乐|特效|转场)\s*(?:[（(][^）)]{0,20}[）)])?\s*[:：]",
                 stripped, flags=re.I,
             ):
+                cls._queue_overlay(pending_overlays, line)
                 annotated_lines.append(line)
                 continue
 
             header_parts = cls._parse_scene_header_parts(stripped, setting_names)
             if header_parts:
                 scene_key += 1
-                pending_scene_duration = 0
+                flush_pending_to_previous()
                 current_location = cls._canonical_location(
                     header_parts.get("location", current_location), alias_map
                 )
@@ -856,7 +984,8 @@ class StoryboardAgent(AgentInterface):
             if annotation and annotation.get("type") in (
                 "subtitle", "sfx", "effect", "transition", "caption", "ui_text", "non_content"
             ):
-                # 叠加层与界面文字不产生剧本单元，只保留给分镜作为镜头描述上下文。
+                # 叠加层与界面文字不产生剧本单元，但必须交给分镜：挂到下一个正文单元，由镜头描述承载。
+                cls._queue_overlay(pending_overlays, line, str(annotation.get("type") or ""))
                 annotated_lines.append(line)
                 continue
 
@@ -872,6 +1001,8 @@ class StoryboardAgent(AgentInterface):
                 scene_desc_duration = cls._annotation_duration(annotation, line, False) or cls._action_seconds(line)
                 if scene_desc_duration:
                     pending_scene_duration = max(pending_scene_duration, scene_desc_duration)
+                # 画面描述的文字不丢弃：挂到下一个正文单元，作为该单元必须呈现的画面。
+                cls._queue_visual(pending_visual, line)
                 annotated_lines.append(line)
                 continue
             action_text, spoken_text, speaker, tone = cls._split_action_dialogue(
@@ -889,6 +1020,8 @@ class StoryboardAgent(AgentInterface):
                     r"^(?:【\s*画面描述\s*】|特写|近景|中景|全景|空镜|镜头|画面)\s*[:：]?",
                     stripped, flags=re.I,
                 ):
+                    # 纯画面行不单独成单元，但文字必须交给分镜：挂到下一个正文单元。
+                    cls._queue_visual(pending_visual, line)
                     annotated_lines.append(line)
                     continue
                 is_action = True
@@ -928,6 +1061,8 @@ class StoryboardAgent(AgentInterface):
                 spoken_text=spoken_text,
             )
 
+        # 剧本结尾仍挂着的画面要求或叠加层，并入最后一个单元，不丢弃。
+        flush_pending_to_previous()
         return "\n".join(annotated_lines), units
 
     @classmethod
@@ -1131,8 +1266,9 @@ class StoryboardAgent(AgentInterface):
 
     @staticmethod
     def _scene_item_payload(items: List[dict]) -> List[dict]:
-        return [
-            {
+        payload: List[dict] = []
+        for item in items:
+            entry = {
                 "unit_id": item["unit_id"],
                 "source_unit_id": item.get("source_unit_id", item["unit_id"]),
                 "part_index": item.get("part_index", 1),
@@ -1149,8 +1285,15 @@ class StoryboardAgent(AgentInterface):
                 "is_entry": item.get("is_entry", False),
                 "scene_context": item.get("scene_context", ""),
             }
-            for item in items
-        ]
+            # 画面要求、叠加层与镜头要求来自剧本里未单独成单元的行，必须交给分镜设计。
+            if item.get("visual_context"):
+                entry["visual_context"] = item["visual_context"]
+            if item.get("overlays"):
+                entry["overlays"] = item["overlays"]
+            if item.get("shot_hint"):
+                entry["shot_hint"] = item["shot_hint"]
+            payload.append(entry)
+        return payload
 
     @classmethod
     def _review_context(
@@ -1429,6 +1572,83 @@ class StoryboardAgent(AgentInterface):
     def _opening_camera_prefix(cls, shot_type: str, characters: List[str]) -> str:
         subject = "、".join(characters) if characters else "片段中的所有人物"
         return f"{shot_type}，平视机位，镜头同时拍到{subject}，站位：主要人物面向镜头或彼此成自然对话关系分布。"
+
+    @staticmethod
+    def _compact_requirement(text: str) -> str:
+        return re.sub(r"[\s“”‘’\"'，,。．.！？；：、（）()]+", "", str(text or ""))
+
+    @staticmethod
+    def _split_clauses(text: Any) -> List[str]:
+        """按标点切分成句，保留每句自己的标点，补写时与剧本原文一致。"""
+        return [
+            part.strip() for part in re.findall(r"[^，,。；;！!？?]+[，,。；;！!？?]?", str(text or ""))
+            if part.strip()
+        ]
+
+    @classmethod
+    def _clause_covered(cls, clause: str, contents: List[str]) -> bool:
+        """镜头描述是否已写出这一句画面要求。
+
+        以分句的每一个字都按顺序出现为准：允许模型在字与字之间加入修饰（如「正在」「了」），
+        但只要漏掉任何一个字（尤其是道具、动作的关键词），就视为没有写出，需要补写。
+        """
+        compact = cls._compact_requirement(clause)
+        if not compact:
+            return True
+        if any(compact in content for content in contents):
+            return True
+        if len(compact) <= 2:
+            return False
+        return any(cls._chars_in_order(compact, content) for content in contents)
+
+    @staticmethod
+    def _chars_in_order(clause: str, content: str, max_gap_chars: int = 4) -> bool:
+        """分句的每个字符按顺序出现在描述中，中间最多允许一次不超过 max_gap_chars 个字的插入。
+
+        这样只容忍「正在」「了点」这类一处短修饰；像「烤面包箱子里采购的报价单」那样
+        多处插入别的词，字虽然都出现，语义已经不同，按没有写出处理。
+        """
+        position = 0
+        insertions = 0
+        for char in clause:
+            found = content.find(char, position)
+            if found < 0:
+                return False
+            if position and found > position:
+                insertions += 1
+                if insertions > 1 or found - position - 1 > max_gap_chars:
+                    return False
+            position = found + 1
+        return True
+
+    @classmethod
+    def _ensure_item_requirements_in_shots(cls, items: List[dict], shots: List[dict]) -> None:
+        """画面要求与叠加层来自剧本原文：模型漏写时补到该单元的第一个镜头，保证不丢失。"""
+        contents_by_unit: Dict[str, List[dict]] = {}
+        for shot in shots:
+            contents_by_unit.setdefault(str(shot.get("unit_id")), []).append(shot)
+        for item in items:
+            group = contents_by_unit.get(str(item.get("unit_id"))) or []
+            if not group:
+                continue
+            written = [cls._compact_requirement(shot.get("content")) for shot in group]
+
+            additions: List[str] = []
+            visual_missing = [
+                clause for clause in cls._split_clauses(item.get("visual_context"))
+                if not cls._clause_covered(clause, written)
+            ]
+            if visual_missing:
+                additions.append(f"画面：{''.join(visual_missing)}")
+            for overlay in item.get("overlays") or []:
+                text = str((overlay or {}).get("text") or "").strip()
+                if text and not any(cls._compact_requirement(text) in content for content in written):
+                    additions.append(f"{(overlay or {}).get('label') or '叠加'}：{text}")
+            if additions:
+                first = group[0]
+                content = str(first.get("content") or "").rstrip()
+                suffix = "；".join(additions)
+                first["content"] = f"{content}（{suffix}）" if content else suffix
 
     @classmethod
     def _normalize_segment_design(cls, ep_n: int, plan: dict, raw_design: dict) -> dict:
@@ -1770,7 +1990,10 @@ class StoryboardAgent(AgentInterface):
                     label=f"第 {ep_n} 集片段 {plan.get('segment_number')} 分镜设计",
                     max_retries=1,
                 )
-                return self._normalize_segment_design(ep_n, plan, raw_design)
+                segment = self._normalize_segment_design(ep_n, plan, raw_design)
+                # 画面要求与叠加层是剧本内容：模型漏写时由系统补进镜头，不得丢失。
+                self._ensure_item_requirements_in_shots(plan.get("items") or [], segment.get("shots") or [])
+                return segment
             except Exception as exc:
                 last_error = exc
                 logger.warning(
@@ -1787,7 +2010,9 @@ class StoryboardAgent(AgentInterface):
             plan.get("segment_number"),
             last_error,
         )
-        return self._fallback_design_segment(ep_n, plan)
+        segment = self._fallback_design_segment(ep_n, plan)
+        self._ensure_item_requirements_in_shots(plan.get("items") or [], segment.get("shots") or [])
+        return segment
 
     @staticmethod
     def _render_annotated_script(annotated_script: str, units: List[dict]) -> str:
@@ -1825,6 +2050,30 @@ class StoryboardAgent(AgentInterface):
             timecode = int(unit.get("timecode") or 0)
             if timecode > int(unit.get("duration") or 0):
                 unit["duration"] = timecode
+
+    @classmethod
+    def _apply_block_timecodes(cls, units: List[dict]) -> None:
+        """剧本自带的镜头标题给出的是一段时间范围：这一段内容比范围短时，把差额补到非台词单元。"""
+        groups: Dict[Any, List[dict]] = {}
+        for unit in units:
+            if unit.get("block_timecode"):
+                groups.setdefault(unit.get("block_key"), []).append(unit)
+        for group in groups.values():
+            budget = int(group[0].get("block_timecode") or 0)
+            slack = budget - sum(int(unit.get("duration") or 0) for unit in group)
+            if budget <= 0 or slack <= 0:
+                continue
+            # 只补非台词的停留；这一段全是台词时补到最后一个单元。
+            receivers = [
+                unit for unit in group
+                if not (unit.get("is_dialogue") or unit.get("is_narration"))
+            ] or group[-1:]
+            for unit in receivers:
+                if slack <= 0:
+                    break
+                add = min(slack, max(0, cls.MAX_SEGMENT_DURATION - int(unit.get("duration") or 0)))
+                unit["duration"] = int(unit.get("duration") or 0) + add
+                slack -= add
 
     @staticmethod
     def _apply_duration_budget(
@@ -1928,6 +2177,7 @@ class StoryboardAgent(AgentInterface):
         if not units:
             raise Exception(f"第 {ep_n} 集未能识别出动作或台词")
         target_seconds = int(context.get("target_duration_seconds") or 0)
+        self._apply_block_timecodes(units)
         self._apply_timecode_floor(units, context.get("target_duration_seconds"))
         self._apply_duration_budget(
             units,
@@ -2038,6 +2288,10 @@ class StoryboardAgent(AgentInterface):
             logger.warning("[Storyboard] Episode %s continuity result rejected: %s", ep_n, exc)
             segments = pre_continuity
             self._validate_episode_source_coverage(ep_n, segments, units)
+        # 站位连续性检查可能整体改写镜头描述：再用剧本单元补一次画面要求与叠加层，确保不丢失。
+        self._ensure_item_requirements_in_shots(
+            units, [shot for segment in segments for shot in segment.get("shots") or []],
+        )
         return segments
 
     @classmethod
