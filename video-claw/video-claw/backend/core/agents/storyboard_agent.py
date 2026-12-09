@@ -230,6 +230,7 @@ class StoryboardAgent(AgentInterface):
         "人物", "角色", "场景", "地点", "时间", "标题", "片名", "主题",
         "说明", "备注", "总结", "建议", "旁白", "背景", "道具", "服装", "化妆",
         "特写", "近景", "中景", "全景", "空镜", "动作", "台词",
+        "画面描述", "场景描述", "环境描述", "动作描述", "镜头描述",
     }
     # 剧本自带的镜头标题（如「【0—4秒｜中景】」）：不单独成单元；时间范围作为其后续内容的参考时长，
     # 分隔符后的内容是对镜头的要求，一并挂到其后的正文单元上。
@@ -237,7 +238,10 @@ class StoryboardAgent(AgentInterface):
         r"^\s*[【\[]\s*(\d+)\s*(?:s|S|秒)?\s*[—\-–~至到]\s*(\d+)\s*(?:s|S|秒)?\s*[|｜/、]\s*([^】\]]{1,30}?)\s*[】\]]\s*$"
     )
     # 画面描述行行首可能带的标签；去掉标签后剩余文字是该时刻必须呈现的画面
-    _VISUAL_LABELS = ("画面描述", "画面", "镜头描述", "镜头", "场景", "特写", "近景", "中景", "全景", "空镜")
+    _VISUAL_LABELS = (
+        "画面描述", "场景描述", "环境描述", "动作描述", "镜头描述",
+        "画面", "镜头", "场景", "特写", "近景", "中景", "全景", "空镜",
+    )
     _OVERLAY_LABELS = ("字幕叠加", "字幕", "音效", "音乐", "BGM", "特效", "转场")
     # 叠加层类型 → 写进镜头描述时使用的名称
     _OVERLAY_LABEL_BY_TYPE = {
@@ -1017,7 +1021,8 @@ class StoryboardAgent(AgentInterface):
                 # 纯画面行不单独成 unit；其余「既不是台词也不是显式动作」的行按动作保留，
                 # 不得整行丢弃（无行标注的生成/手改正文靠这条兜底）。
                 if re.match(
-                    r"^(?:【\s*画面描述\s*】|特写|近景|中景|全景|空镜|镜头|画面)\s*[:：]?",
+                    r"^(?:【\s*(?:画面|场景|环境)描述\s*】|(?:画面|场景|环境|动作)描述"
+                    r"|特写|近景|中景|全景|空镜|镜头|画面)\s*[:：]?",
                     stripped, flags=re.I,
                 ):
                     # 纯画面行不单独成单元，但文字必须交给分镜：挂到下一个正文单元。
@@ -1602,21 +1607,25 @@ class StoryboardAgent(AgentInterface):
         return any(cls._chars_in_order(compact, content) for content in contents)
 
     @staticmethod
-    def _chars_in_order(clause: str, content: str, max_gap_chars: int = 4) -> bool:
-        """分句的每个字符按顺序出现在描述中，中间最多允许一次不超过 max_gap_chars 个字的插入。
+    def _chars_in_order(clause: str, content: str) -> bool:
+        """分句的每个字符按顺序出现在描述中，中间只允许很少的插入。
 
-        这样只容忍「正在」「了点」这类一处短修饰；像「烤面包箱子里采购的报价单」那样
-        多处插入别的词，字虽然都出现，语义已经不同，按没有写出处理。
+        容忍「正在」「了点」或「站在…后」这类合计不超过三个字、每处不超过两个字的修饰；
+        漏字，或像「烤面包箱子里采购的报价单」那样插入更多内容，都按没有写出处理。
         """
         position = 0
         insertions = 0
+        inserted_chars = 0
         for char in clause:
             found = content.find(char, position)
             if found < 0:
                 return False
             if position and found > position:
+                # position 是上一个匹配字符的下一个位置，两者之间就是插入的字符
+                gap = found - position
                 insertions += 1
-                if insertions > 1 or found - position - 1 > max_gap_chars:
+                inserted_chars += gap
+                if insertions > 2 or gap > 2 or inserted_chars > 3:
                     return False
             position = found + 1
         return True

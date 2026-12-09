@@ -193,13 +193,25 @@ def test_bracketed_visual_description_is_scene_description():
     assert units[0]["visual_context"] == "周一早上，支行办公室，桌上摊着厚厚的文件。"
 
 
+def test_visual_description_labels_without_annotations_are_attached():
+    # 没有行标注的正文（生成剧本/手改正文）：带「画面描述：」等标签的行同样挂到相邻台词上，
+    # 不会被当成说话人为「画面描述」的台词而独立成镜头
+    for label in ("画面描述：", "场景描述：", "环境描述：", "动作描述：", "【画面描述】"):
+        units = _annotate([f"{label}老板翻看贷款介绍页。", "老板：“那要准备什么材料？”"])
+        assert len(units) == 1, label
+        assert units[0]["visual_context"] == "老板翻看贷款介绍页。", label
+
+
 def test_paraphrase_with_long_insertions_is_not_treated_as_written():
     # 字都出现但中间插入了别的词（「烤面包箱子里采购的报价单」），语义已经不同：仍然补写
     clause = "烤箱采购报价单"
     content = SB._compact_requirement("画面上是烤面包箱子里采购的报价单。")
     assert SB._clause_covered(clause, [content]) is False
-    # 只多一个「正在」仍算已写出
+    # 只多一处「正在」仍算已写出；「站在…后」这种两处一字修饰也算已写出，不重复补写
     assert SB._clause_covered("老板在收银台清点订单", [SB._compact_requirement("老板正在收银台清点订单")])
+    assert SB._clause_covered("老板在收银台清点订单", [SB._compact_requirement("老板站在收银台后清点订单")])
+    # 插入的词较长时仍按没有写出处理
+    assert SB._clause_covered("烤箱采购报价单", [SB._compact_requirement("烤箱旁边的采购的报价单")]) is False
 
 
 def test_model_can_still_delete_labelled_non_content():
