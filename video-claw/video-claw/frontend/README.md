@@ -23,7 +23,7 @@ This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-
 
 | 类别 | 不要用 | 替代写法 |
 | --- | --- | --- |
-| 颜色透明度 | `bg-current/50`、`border-current/20` 等 `*-current/NN` | 调色板颜色 + `/NN`（会生成 hex8 回退），如 `border-red-800/20` |
+| 颜色透明度 | current 色叠加 `/NN` 透明度（如 50、20） | 调色板颜色 + `/NN`（会生成 hex8 回退），如 `border-red-800/20` |
 | 隐藏滚动条 | 内联 `scrollbarWidth`（Chrome 121+） | `.scrollbar-hide` 类（`app/globals.css`，自带 `::-webkit-scrollbar{display:none}`） |
 | CSS 色彩函数 | `color-mix()`、`lab()`、`lch()`、`oklab()`、`oklch()`、`light-dark()` | 用调色板 hex；确需新色彩函数必须自带 `@supports` 顶层回退 |
 | CSS 新特性 | `text-wrap: balance/pretty`、`field-sizing`、`interpolate-size`、anchor positioning、`@starting-style`、`@scope`、无前缀 `mask-*`、`background-clip: text` | 不用，或手写 `-webkit-` 前缀 + 降级样式 |
