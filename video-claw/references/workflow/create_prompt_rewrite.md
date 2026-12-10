@@ -102,7 +102,8 @@ curl -X PATCH "http://localhost:8000/api/project/{session_id}/artifact/prompt_re
 | 错误 | 原因 | 解决方法 |
 |------|------|----------|
 | `提示词改写阶段未启用` | `h3_rewrite.enable=false` | 在设置页「H3 提示词改写」开启，或 `.env` 配置 `VC_H3_REWRITE__ENABLE=true` |
-| `结构校验未通过：...` | LLM 输出漏字段/抽象词/标签不一致/关键帧对齐或时间轴不合规 | 系统已自动带草稿回喂重试 ≤2 次；仍失败可单条重新生成 |
+| `结构校验未通过：...` | LLM 输出漏字段/抽象词/标签不一致/关键帧对齐或时间轴不合规 | 系统已自动带草稿回喂重试 ≤2 次；**末次调用只改写不校验**，至少有一行以必填字段名开头的输出会直接采用（`best_effort=true`，界面按普通完成条目呈现）。若提示 `[Shot N] 缺少 cut time`，先看正文里的真实镜头头是否带 `At MM:SS.mmm`（对齐声明与 `retention_analysis` 里的 `[Shot N]` 引用不计） |
+| 条目带 `best_effort=true` / `validation_violations` | 末次（或补跑轮）输出未通过校验但已采用 | 仅产物与接口可查，界面不展示告警与违规清单；需要时从产物读取违规清单做手工修订或单条重新生成；不阻塞后续阶段 |
 | 条目带 `quality.verdict=needs_revision` | 质量评审不达标但硬校验通过（软门槛，不阻塞） | 可直接采用，或按问题清单做单条修订；评审启用时才会出现该字段 |
-| 条目 status=failed | LLM 调用失败 / 校验重试耗尽 | 单条重新生成；不阻塞其他条目；视频阶段对失败条目回退默认拼装 |
+| 条目 status=failed | LLM 调用失败 / 输出为空 / 输出没有行首必填字段名 | 单条重新生成；不阻塞其他条目；视频阶段对失败条目回退默认拼装 |
 | `grounding.text_only=true` | VLM 不可用或 grounding 开关关闭 | 改写仍完成（纯文本输入，模式不变）；可配置 `h3_rewrite.vlm_model` 后重试 |

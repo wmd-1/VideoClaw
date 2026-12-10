@@ -19,19 +19,83 @@ def _segment() -> dict:
     }
 
 
-def test_rewrite_one_parse_failure_returns_empty_not_fallback(monkeypatch):
+def test_rewrite_one_last_attempt_rejects_output_without_field_marker(monkeypatch):
+    """末次只改写不校验仍有最小门槛：句中出现字段名或完全没有字段名的输出都不是提示词，不得采用。"""
     agent = PromptRewriteAgent()
     monkeypatch.setattr(agent, "_check_cancel", lambda: None)
-    monkeypatch.setattr(agent, "_query_llm", lambda *a, **k: "这不是合法提示词，缺少所有字段")
+    calls: list = []
+    # 字段名只出现在句子中间（不是行首字段标签）：按行首门槛不得采用
+    reply = "抱歉，我无法按 integrated_multimodal_description: 的结构输出。这不是合法提示词。"
+
+    def query(system_prompt, guide, request_text, llm_model):
+        calls.append(request_text)
+        return reply
+
+    monkeypatch.setattr(agent, "_query_llm", query)
 
     sections = PromptRewriteAgent._render_sections("", "小陈站立", "", [], "")
     rewritten, violations, rejected, _quality = asyncio.run(agent._rewrite_one(
         _segment(), "I2VA", "system", "guide", "fake-model", sections,
     ))
-    assert rewritten == ""
+    assert rewritten == "", "句中出现字段名的废稿不得采用"
     assert violations
-    assert rejected
-    assert "这不是合法提示词" in rejected
+    assert reply in rejected
+    assert len(calls) == 3, "首次 + 2 次回喂重试，末次不采用后也不再重试"
+    assert "被拒草稿" in calls[1]
+    assert "被拒草稿" not in calls[2], "连续两轮问题清单相同 → 回退为不带草稿的完整重写"
+
+
+def test_rewrite_one_last_attempt_adopts_unvalidated_output_with_fields(monkeypatch):
+    """末次只改写不校验：带字段名但切点不合规的输出直接采用，违规清单仅作诊断。"""
+    agent = PromptRewriteAgent()
+    monkeypatch.setattr(agent, "_check_cancel", lambda: None)
+    calls: list = []
+    # 有必填字段，但 [Shot 2] 没有切点：结构可用、时间轴不合规
+    draft = (
+        "**integrated_multimodal_description:** [Shot 1] A young man stands in a bank hall for 5 seconds. "
+        "[Shot 2] The camera cuts to a counter.\n"
+        "overall_soundscape: Quiet interior room tone.\n"
+        "non_diegetic_music: N/A\n"
+    )
+
+    def query(system_prompt, guide, request_text, llm_model):
+        calls.append(request_text)
+        return draft
+
+    monkeypatch.setattr(agent, "_query_llm", query)
+    sections = PromptRewriteAgent._render_sections("", "小陈站立", "", [], "")
+    rewritten, violations, rejected, _quality = asyncio.run(agent._rewrite_one(
+        _segment(), "T2VA", "system", "guide", "fake-model", sections,
+    ))
+    assert rewritten.startswith("integrated_multimodal_description:"), "加粗字段名已还原为裸字段名"
+    assert any("缺少严格递增的 cut time" in item for item in violations)
+    assert rejected == ""
+    assert len(calls) == 3, "前两次仍校验回喂，末次采用后不再重试"
+
+
+def test_rewrite_one_earlier_attempts_are_still_validated(monkeypatch):
+    """只改写不校验只作用于末次：前序调用通过校验即返回，不等到末次。"""
+    agent = PromptRewriteAgent()
+    monkeypatch.setattr(agent, "_check_cancel", lambda: None)
+    outputs = ["not a valid prompt", (
+        "integrated_multimodal_description: [Shot 1] A young man stands in a bank hall for 5 seconds.\n"
+        "overall_soundscape: Quiet interior room tone.\n"
+        "non_diegetic_music: N/A\n"
+    )]
+    calls: list = []
+
+    def query(system_prompt, guide, request_text, llm_model):
+        calls.append(request_text)
+        return outputs[len(calls) - 1]
+
+    monkeypatch.setattr(agent, "_query_llm", query)
+    sections = PromptRewriteAgent._render_sections("", "小陈站立", "", [], "")
+    rewritten, violations, _, _quality = asyncio.run(agent._rewrite_one(
+        _segment(), "T2VA", "system", "guide", "fake-model", sections,
+    ))
+    assert rewritten == outputs[1].strip()
+    assert violations == []
+    assert len(calls) == 2
 
 
 def test_rewrite_segment_failure_marks_item_failed_without_version(monkeypatch):
@@ -46,7 +110,7 @@ def test_rewrite_segment_failure_marks_item_failed_without_version(monkeypatch):
     long_rejected = "x" * 5000
 
     async def failed_rewrite(segment, mode, system_prompt, guide, llm_model, sections,
-                             picture_count=None):
+                             picture_count=None, **kwargs):
         return "", ["缺少必填字段：镜头运动"], long_rejected, None
 
     monkeypatch.setattr(agent, "_rewrite_one", failed_rewrite)

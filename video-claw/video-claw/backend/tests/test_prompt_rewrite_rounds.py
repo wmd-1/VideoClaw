@@ -61,7 +61,7 @@ def _run(agent: PromptRewriteAgent, segments: List[dict]) -> Dict[str, Dict[str,
 def test_repair_round_runs_only_for_validation_failures(monkeypatch):
     calls: List[str] = []
 
-    async def script(segment, mode, system_prompt, guide, llm_model, sections, picture_count=None):
+    async def script(segment, mode, system_prompt, guide, llm_model, sections, picture_count=None, **kwargs):
         calls.append(sections.get("revision_section") or "")
         # 单测层面 _rewrite_one 被整体替换：每次调用代表一轮，内部 1+2 重试由其它用例覆盖
         if len(calls) == 1:
@@ -86,7 +86,7 @@ def test_repair_round_runs_only_for_validation_failures(monkeypatch):
 def test_passed_items_are_not_called_again(monkeypatch):
     calls: List[str] = []
 
-    async def script(segment, mode, system_prompt, guide, llm_model, sections, picture_count=None):
+    async def script(segment, mode, system_prompt, guide, llm_model, sections, picture_count=None, **kwargs):
         calls.append(segment["id"])
         if segment["id"] == "seg_01_02" and calls.count("seg_01_02") == 1:
             return "", [CUT_VIOLATION], "partial", None
@@ -103,7 +103,7 @@ def test_passed_items_are_not_called_again(monkeypatch):
 def test_exception_failures_are_not_repaired(monkeypatch):
     calls: List[int] = []
 
-    async def script(segment, mode, system_prompt, guide, llm_model, sections, picture_count=None):
+    async def script(segment, mode, system_prompt, guide, llm_model, sections, picture_count=None, **kwargs):
         calls.append(1)
         raise RuntimeError("model down")
 
@@ -116,7 +116,7 @@ def test_exception_failures_are_not_repaired(monkeypatch):
 
 
 def test_best_effort_candidate_is_adopted_when_structure_usable(monkeypatch):
-    async def script(segment, mode, system_prompt, guide, llm_model, sections, picture_count=None):
+    async def script(segment, mode, system_prompt, guide, llm_model, sections, picture_count=None, **kwargs):
         return "", [CUT_VIOLATION], "integrated_multimodal_description: usable but unordered", None
 
     agent, events = _agent(monkeypatch, script)
@@ -138,7 +138,7 @@ def test_best_effort_candidate_is_adopted_when_structure_usable(monkeypatch):
 
 
 def test_best_effort_is_rejected_when_candidate_is_not_structural(monkeypatch):
-    async def script(segment, mode, system_prompt, guide, llm_model, sections, picture_count=None):
+    async def script(segment, mode, system_prompt, guide, llm_model, sections, picture_count=None, **kwargs):
         return "", [FATAL_VIOLATION], "partial text without required fields", None
 
     agent, _events = _agent(monkeypatch, script)
@@ -166,8 +166,63 @@ def test_best_effort_item_feeds_video_prompt_resolution():
     assert resolved["text"] == "integrated_multimodal_description: best effort body"
 
 
-def test_judge_runs_at_most_once_across_rounds(monkeypatch):
-    """真实 _rewrite_one：首轮三次都不过校验（无评审）→ 补跑轮通过 → 评审恰好 1 次。"""
+def test_last_attempt_unvalidated_adoption_skips_repair_round(monkeypatch):
+    """真实 _rewrite_one：首轮三次都不过校验 → 末次只改写不校验直接采用，不补跑、不评审。"""
+    from config import Config
+
+    judge_calls: List[int] = []
+    bad = "integrated_multimodal_description: [Shot 1] bad for 8 seconds"
+    calls: List[str] = []
+
+    agent, events = _agent(monkeypatch, None)
+
+    def query(system_prompt, guide, request_text, llm_model):
+        calls.append(request_text)
+        return bad
+
+    monkeypatch.setattr(agent, "_query_llm", query)
+    monkeypatch.setattr(agent, "_run_judge", lambda *a, **k: judge_calls.append(1) or {"verdict": "pass"})
+    monkeypatch.setattr(Config, "H3_REWRITE_JUDGE_ENABLED", True)
+    monkeypatch.setattr(Config, "H3_REWRITE_LLM_MODEL", "fake-model")
+
+    result = _run(agent, [_segment()])
+    item = result["seg_01_01"]
+    assert item["status"] == "done"
+    assert item["best_effort"] is True
+    assert item["rewritten_prompt"] == bad
+    assert item["validation_violations"], "只改写不校验采用的条目须带诊断清单"
+    assert item.get("rejected_output") is None, "诊断以采用正文为准，不残留被拒草稿"
+    assert len(calls) == 3, "末次采用后不再补跑"
+    assert judge_calls == [], "末次只改写不校验，不触发评审"
+    statuses = [event["status"] for event in events]
+    assert statuses.count("running") == 1 and statuses.count("done") == 1
+    done_event = [event for event in events if event["status"] == "done"][-1]
+    assert done_event["best_effort"] is True, "完成事件须携带标识（供诊断，界面仍按普通完成条目呈现）"
+    assert done_event["validation_violations"] == item["validation_violations"]
+
+
+def test_last_attempt_without_fields_stays_failed_and_never_enters_video(monkeypatch):
+    """真实 _rewrite_one：三次都返回无字段名的废稿 → 末次不采用；补跑轮同样不采用 → 条目失败。"""
+    agent, _events = _agent(monkeypatch, None)
+    calls: List[int] = []
+
+    def query(system_prompt, guide, request_text, llm_model):
+        calls.append(1)
+        return "抱歉，我无法完成这个改写。"
+
+    monkeypatch.setattr(agent, "_query_llm", query)
+    result = _run(agent, [_segment()])
+    item = result["seg_01_01"]
+    assert item["status"] == "failed"
+    assert item["rewritten_prompt"] == ""
+    assert item.get("best_effort") is None
+    assert "结构校验未通过" in item["error"]
+    assert len(calls) == 6, "首轮 3 次 + 补跑轮 3 次，均不采用"
+    assert item["validation_violations"], "失败条目保留诊断清单"
+
+
+def test_repair_round_is_unvalidated_and_judged_at_most_once(monkeypatch):
+    """真实 _rewrite_one：首轮末次输出为空 → 补跑轮只改写不校验采用；评审跨轮至多 1 次。"""
     from config import Config
 
     judge_calls: List[int] = []
@@ -177,7 +232,8 @@ def test_judge_runs_at_most_once_across_rounds(monkeypatch):
         "overall_soundscape: Quiet room tone.\n"
         "non_diegetic_music: N/A\n"
     )
-    drafts = [bad, bad, bad, good]
+    # 首轮：草稿无效 → 末次输出为空（返回最优草稿触发补跑）；补跑轮：只改写不校验
+    drafts = [bad, "", "", good]
 
     def judge(*args, **kwargs):
         judge_calls.append(1)
@@ -191,6 +247,7 @@ def test_judge_runs_at_most_once_across_rounds(monkeypatch):
 
     result = _run(agent, [_segment()])
     assert result["seg_01_01"]["status"] == "done"
+    assert result["seg_01_01"].get("best_effort") is None
     assert len(judge_calls) == 1, "跨补跑轮评审至多 1 次/条目"
 
 
@@ -200,7 +257,7 @@ def test_cross_round_best_keeps_fewer_violations(monkeypatch):
     better = ["违规 A", "违规 B"]
     worse = ["违规 A", "违规 B", "违规 C"]
 
-    async def script(segment, mode, system_prompt, guide, llm_model, sections, picture_count=None):
+    async def script(segment, mode, system_prompt, guide, llm_model, sections, picture_count=None, **kwargs):
         calls.append(1)
         if len(calls) == 1:
             return "", better, "round1-better-draft", None

@@ -176,7 +176,7 @@ def test_l2va_production_input_uses_next_segment_frame(monkeypatch):
     seen = {}
 
     async def fake_rewrite_one(segment, mode, system_prompt, guide, llm_model, sections,
-                               picture_count=None):
+                               picture_count=None, **kwargs):
         seen[segment["id"]] = (mode, picture_count)
         return "改写结果", [], "", None
 
@@ -203,6 +203,38 @@ def test_l2va_production_input_uses_next_segment_frame(monkeypatch):
     ))
 
     assert seen == {"seg_01": ("L2VA", 1)}
+
+
+def test_bold_field_labels_are_normalized_before_validation():
+    """`**field:**` 这类加粗字段名在校验前还原为裸字段名：不误报缺字段，正文识别也生效。"""
+    from core.agents.prompt_rewrite_agent import _normalize_field_labels
+
+    bold = _t2va(8).replace(
+        "integrated_multimodal_description:", "**integrated_multimodal_description:**",
+    ).replace("\noverall_soundscape:", "\n**overall_soundscape:**").replace(
+        "\nnon_diegetic_music:", "\n**non_diegetic_music:**",
+    )
+    assert "缺少必填字段" in " ".join(_validate_h3_prompt(bold, "T2VA", 8, picture_count=0))
+    fixed = _normalize_field_labels(bold)
+    assert "**integrated_multimodal_description:**" not in fixed
+    assert _validate_h3_prompt(fixed, "T2VA", 8, picture_count=0) == []
+    # 只还原行首的字段标签，正文里的加粗内容不受影响
+    assert _normalize_field_labels("A **summary:** inside a sentence") == "A **summary:** inside a sentence"
+
+
+def test_required_field_marker_gate_requires_line_start_field_label():
+    """门槛按行首字段名（允许空白与 `**` 装饰）判定；句中出现字段名不算提示词结构。"""
+    from core.agents.prompt_rewrite_agent import _has_required_field_marker
+
+    assert _has_required_field_marker("**detailed_description:** text", "Ref2VA")
+    assert _has_required_field_marker("integrated_multimodal_description: text", "T2VA")
+    assert _has_required_field_marker("   overall_soundscape: quiet room tone", "T2VA")
+    assert not _has_required_field_marker(
+        "解释：输出必须包含 integrated_multimodal_description: 字段，但我拒绝改写。", "T2VA",
+    ), "句中提及字段名不是提示词结构"
+    assert not _has_required_field_marker("integrated_multimodal_description 以下是内容", "T2VA"), "行首字段名缺冒号不算结构"
+    assert not _has_required_field_marker("detailed_description", "T2VA"), "Ref2VA 字段名不算基础模式的字段"
+    assert not _has_required_field_marker("这不是合法提示词，缺少所有字段", "T2VA")
 
 
 def test_rewrite_one_normalizes_missing_blank_line(monkeypatch):

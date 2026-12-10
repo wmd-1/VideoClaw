@@ -8,7 +8,8 @@
 核心机制（决策文档 §5.2/§5.6 实现约束）：
 - mode resolver（纯函数）：video_generation_mode + 素材角色 → T2VA/I2VA/L2VA/FL2VA/Ref2VA；
   与 models/custom_video.py::_task_for_input 的传输层 task（t2va/fl2va/ref2va）满足两级契约。
-- 每分镜正常路径 1 次 LLM 调用；字段级校验失败带违规清单回喂重试，至多 2 次（有界，非 Agent Loop）。
+- 每分镜正常路径 1 次 LLM 调用；字段级校验失败带违规清单回喂重试，至多 2 次（有界，非 Agent Loop）；
+  末次调用与补跑轮只改写不校验（非空且行首含必填字段名才采用，违规仅作诊断），保证条目有结果。
 - 质量四件套：A 跨分镜上下文链（五级优先级，continuity 不得覆盖权威事实）、
   B 角色/场景知识注入、C VLM 参考图 grounding（独立开关 + hash 缓存，失败回退保留模式）、
   D 字段级结构校验器。
@@ -46,9 +47,10 @@ from prompts.loader import load_prompt
 
 logger = logging.getLogger(__name__)
 
-# 校验失败重试上限（含首次共 1 + MAX 次调用）
+# 校验失败重试上限（含首次共 1 + MAX 次调用）；末次调用只改写不校验（行首含必填字段名才采用）。
 MAX_VALIDATE_RETRIES = 2
-# 整轮补跑轮数（首轮之外再跑几轮）：只针对“校验未通过且存在被拒草稿”的条目，
+# 整轮补跑轮数（首轮之外再跑几轮）：只针对“校验未通过且存在被拒草稿”的条目
+# （末次调用只改写不校验后，实际只剩末次输出为空等边界），补跑轮同样只改写不校验；
 # 单条目生成调用总预算 = (1 + MAX_VALIDATE_RETRIES) * (1 + EXTRA_REWRITE_ROUNDS)。
 EXTRA_REWRITE_ROUNDS = 1
 
@@ -106,6 +108,18 @@ def _is_usable_best_effort(violations: List[str]) -> bool:
     return not any(
         marker in text for text in violations for marker in _BEST_EFFORT_FATAL_MARKERS
     )
+
+
+def _has_required_field_marker(text: str, mode: str) -> bool:
+    """只改写不校验的采用门槛：正文至少有一行以该模式的必填字段名开头（允许空白与 `**` 装饰）。
+
+    与 `_normalize_field_labels` 使用同一行首字段名模式（字段名 + 冒号）；句中出现
+    字段名（解释性回复、清单提及）不是提示词结构，不得据此采用。
+    """
+    if not text:
+        return False
+    fields = REF_FIELDS if mode == "Ref2VA" else BASE_FIELDS
+    return any(match.group(1) in fields for match in _FIELD_LABEL_RE.finditer(text))
 
 
 def _event_item_summary(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -173,12 +187,28 @@ def _normalize_keyframe_spacing(text: str, mode: str) -> str:
     return text
 
 
+# 字段名的 Markdown 加粗写法（`**field:**`）：校验前还原为裸字段名，纯格式差异不触发重试
+_FIELD_LABEL_RE = re.compile(
+    r"(?m)^[ \t]*\**[ \t]*(" + "|".join(REF_FIELDS + BASE_FIELDS) + r")[ \t]*\**[ \t]*:"
+)
+
+
+def _normalize_field_labels(text: str) -> str:
+    """把 `**integrated_multimodal_description:**` 这类加粗字段名还原为裸字段名（只改标签写法）。"""
+    if not text:
+        return text
+    return _FIELD_LABEL_RE.sub(r"\1:", text)
+
+
 # 镜头边界处的 cut time：只规范化时间“写法”，不改数值、不补造缺失的时间点。
+# [Shot N] 与 At 之间允许常见分隔写法（":" / "-" / "—" / "(" / "**"）；
+# 秒与毫秒之间接受 "." / ":" / ","（逗号小数不得被截成 .000 而悄悄改掉时间值）。
+_CUT_TIME_PREFIX = r"(\[Shot\s+(\d+)\][\s:*\-–—(]*At\s+)"
 _CUT_TIME_CLOCK_RE = re.compile(
-    r"(\[Shot\s+(\d+)\]\s*At\s+)(\d{1,2}):(\d{1,2})(?:[.:](\d{1,3}))?", re.IGNORECASE,
+    _CUT_TIME_PREFIX + r"(\d{1,2}):(\d{1,2})(?:[.,:](\d{1,3}))?(?![.,:]\d)", re.IGNORECASE,
 )
 _CUT_TIME_SECONDS_RE = re.compile(
-    r"(\[Shot\s+(\d+)\]\s*At\s+)(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds)\b", re.IGNORECASE,
+    _CUT_TIME_PREFIX + r"(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds)\b", re.IGNORECASE,
 )
 
 
@@ -186,7 +216,8 @@ def _normalize_cut_time_format(text: str) -> str:
     """把镜头开头 cut time 的写法统一为官方 `At MM:SS.mmm`（确定性规范化）。
 
     只处理 `[Shot N]` 之后的第一个 `At` 时间点：`At 3.5s` / `At 3.5 seconds` /
-    `At 0:03.5` / `At 00:03` / `At 00:03:500` → `At 00:03.500`。
+    `At 0:03.5` / `At 00:03` / `At 00:03:500` → `At 00:03.500`；`[Shot N]` 与 `At`
+    之间的 `:` / `-` / `—` / `(` / `**` 等分隔写法一并接受。
     不改变时间值、不新增缺失的切点、不删首个镜头的时间戳（后者仍由校验器判违规）。
     """
     if not text:
@@ -299,17 +330,49 @@ def _validate_keyframe_alignment(text: str, mode: str, duration: int) -> List[st
     return violations
 
 
-def _validate_shot_timeline(text: str, duration: int) -> List[str]:
-    """镜头时间轴：首镜头无时间戳、cut time 严格递增、时间点不越界（base-en L88）。"""
+# 镜头头的识别范围：基础模式取 integrated_multimodal_description 段，Ref2VA 取
+# detailed_description 段。对齐声明与 subject_definitions / summary / retention_analysis
+# 里的 [Shot N] 是引用（官方 ref-en 示例即 "(appears in [Shot 1], [Shot 2])"），不是镜头头。
+_BODY_FIELDS = {
+    "Ref2VA": ("detailed_description", "overall_soundscape"),
+    "default": ("integrated_multimodal_description", "overall_soundscape"),
+}
+# 括注里的 [Shot N] 引用（如 "(from [Shot 2])"）不是镜头头；括注内自带切点时保留
+_PAREN_SHOT_RE = re.compile(r"\([^()]*\[Shot\s+\d+\][^()]*\)", re.IGNORECASE)
+
+
+def _description_body(text: str, mode: str) -> str:
+    """描述正文：镜头头只在这里识别。字段缺失时回退为全文（缺字段由必填校验单独报告）。"""
+    start_field, end_field = _BODY_FIELDS.get(mode, _BODY_FIELDS["default"])
+    match = re.search(
+        rf"^\s*{start_field}\s*:(.*?)(?=\n\s*{end_field}\s*:|\Z)", text, re.DOTALL | re.MULTILINE,
+    )
+    return match.group(1) if match else text
+
+
+def _strip_shot_mentions(body: str) -> str:
+    """去掉括注里的 [Shot N] 引用，避免被当成缺切点的镜头头。"""
+    def _keep(match: re.Match) -> str:
+        return match.group(0) if re.search(r"At\s+\d", match.group(0), re.IGNORECASE) else " "
+
+    return _PAREN_SHOT_RE.sub(_keep, body)
+
+
+def _validate_shot_timeline(text: str, duration: int, mode: str) -> List[str]:
+    """镜头时间轴：首镜头无时间戳、cut time 严格递增、时间点不越界（base-en L88）。
+
+    镜头头只在描述正文识别（见 _description_body），非正文里的 [Shot N] 引用不参与。
+    """
     violations: List[str] = []
-    shots = re.findall(r"\[Shot\s+(\d+)\](.*?)(?=\[Shot\s+\d+\]|$)", text, re.DOTALL)
+    body = _strip_shot_mentions(_description_body(text, mode))
+    shots = re.findall(r"\[Shot\s+(\d+)\](.*?)(?=\[Shot\s+\d+\]|$)", body, re.DOTALL)
     cut_times: List[float] = []
-    for number, body in shots:
+    for number, body_text in shots:
         if int(number) == 1:
-            if re.search(r"At\s+\d{2}:\d{2}\.\d{3}", body, re.IGNORECASE):
+            if re.search(r"At\s+\d{2}:\d{2}\.\d{3}", body_text, re.IGNORECASE):
                 violations.append("首个镜头不得添加时间戳（[Shot 1] 内出现 At MM:SS.mmm）")
             continue
-        match = re.search(r"At\s+(\d{2}):(\d{2}\.\d{3})", body, re.IGNORECASE)
+        match = re.search(r"At\s+(\d{2}):(\d{2}\.\d{3})", body_text, re.IGNORECASE)
         if match:
             cut_times.append(_seconds_from_mmss(match.group(1), match.group(2)))
         else:
@@ -318,7 +381,7 @@ def _validate_shot_timeline(text: str, duration: int) -> List[str]:
         if cut_times[index] <= cut_times[index - 1]:
             violations.append("后续镜头的 cut time 必须严格递增")
             break
-    for mm, ss in re.findall(r"At\s+(\d{2}):(\d{2}\.\d{3})", text, re.IGNORECASE):
+    for mm, ss in re.findall(r"At\s+(\d{2}):(\d{2}\.\d{3})", body, re.IGNORECASE):
         value = _seconds_from_mmss(mm, ss)
         if value > duration + 1e-6:
             violations.append(f"时间点 {value:.2f}s 超出目标时长（{duration} 秒）")
@@ -378,8 +441,8 @@ def _validate_h3_prompt(text: str, mode: str, duration: int, *,
     else:
         violations.extend(_validate_keyframe_alignment(text, mode, duration))
 
-    # R5-R7：镜头时间轴与时间点
-    violations.extend(_validate_shot_timeline(text, duration))
+    # R5-R7：镜头时间轴与时间点（镜头头只在描述正文识别）
+    violations.extend(_validate_shot_timeline(text, duration, mode))
 
     # R8：<Picture N> 必须对应实际参考图数量
     if picture_count is not None:
@@ -921,9 +984,14 @@ class PromptRewriteAgent(AgentInterface):
 
     async def _rewrite_one(self, segment: Dict[str, Any], mode: str, system_prompt: str, guide: str,
                            llm_model: str, sections: Dict[str, str],
-                           picture_count: Optional[int] = None) -> Tuple[str, List[str], str, Optional[Dict]]:
+                           picture_count: Optional[int] = None, *,
+                           unvalidated: bool = False) -> Tuple[str, List[str], str, Optional[Dict]]:
         """单分镜改写：1 次正常调用 + 校验失败带草稿与违规清单回喂重试 ≤2 次。
 
+        末次调用与补跑轮（`unvalidated=True`，失败之后的重试）只改写不校验：非空且
+        有一行以必填字段名开头的输出直接采用以保证条目有结果，违规清单仅作诊断随
+        返回值透出，不阻塞、不再重试；完全没有字段名（或只在句中出现）的输出不是
+        提示词，仍按未通过处理。
         返回 (提示词, 违规清单, 最后一次被拒输出, quality)；
         评审关闭时 quality 恒为 None，调用次数与既有行为一致。
         """
@@ -954,7 +1022,8 @@ class PromptRewriteAgent(AgentInterface):
             assistant_text = await asyncio.to_thread(
                 self._query_llm, system_prompt, guide, request_text, llm_model
             )
-            rewritten = _normalize_keyframe_spacing(_extract_prompt(assistant_text), mode)
+            rewritten = _normalize_field_labels(_extract_prompt(assistant_text))
+            rewritten = _normalize_keyframe_spacing(rewritten, mode)
             rewritten = _normalize_cut_time_format(rewritten)
             last_output = rewritten or last_output
             prev_feedback = violations
@@ -984,6 +1053,19 @@ class PromptRewriteAgent(AgentInterface):
                         continue
                 _mark_quality_applies(quality, rewritten)
                 return rewritten, [], "", quality
+            # 只改写不校验：末次调用与补跑轮（失败之后的重试）的未通过输出直接采用，
+            # 保证条目有结果（已有通过校验的版本时仍以其为准）；违规清单仅作诊断随
+            # 返回值透出（条目带 best_effort 诊断字段，界面仍按普通完成条目呈现），不阻塞、不再重试。
+            # 最小门槛：正文至少有一行以必填字段名开头；完全没有字段名（或只在句中出现）的输出
+            # 不是提示词，不得采用。
+            if (
+                rewritten
+                and (unvalidated or attempt == MAX_VALIDATE_RETRIES)
+                and not last_valid
+                and _has_required_field_marker(rewritten, mode)
+            ):
+                _mark_quality_applies(quality, "")
+                return rewritten, list(violations), "", quality
             if violations:
                 record_call(
                     event_type="validation_retry", call_kind="text", model=llm_model,
@@ -1192,11 +1274,23 @@ class PromptRewriteAgent(AgentInterface):
                     rewritten, violations, rejected, quality = await self._rewrite_one(
                         segment, mode, system_prompt, guide, llm_model, sections,
                         picture_count=picture_count,
+                        # 补跑轮是失败之后的重试：只改写不校验，非空输出即采用
+                        unvalidated=pass_index > 0,
                     )
                 if rewritten:
                     item = self._make_item(segment, rewritten, mode, grounding_meta, prev_item, fingerprint=fingerprint, dimensions=dimensions)
                     self._append_version(item, rewritten, source="agent")
                     item["continuity"] = _continuity_from_prompt(rewritten, mode)
+                    if violations:
+                        # 只改写不校验采用的条目：违规清单随条目下发（供诊断，界面仍按普通完成条目呈现），不阻塞；
+                        # 诊断字段以本次采用正文为准，清掉跨轮候选，避免收尾时被旧草稿覆盖
+                        item["best_effort"] = True
+                        item["validation_violations"] = list(violations)
+                        best_candidates.pop(segment["id"], None)
+                        logger.info(
+                            "prompt_rewrite: 分镜 %s 末次调用未通过校验，按只改写策略采用（%d 项违规）",
+                            segment["id"], len(violations),
+                        )
                     if pass_index == 0:
                         continuity_summaries.append(item["continuity"])
                 else:

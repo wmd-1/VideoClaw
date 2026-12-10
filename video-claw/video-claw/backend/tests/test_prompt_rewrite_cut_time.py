@@ -31,6 +31,76 @@ def test_cut_time_variants_are_normalized_to_official_format():
     assert "[Shot 2] At 00:03.500" in _normalize_cut_time_format("[Shot 2] At 3.5 seconds, cut")
 
 
+def test_cut_time_separators_and_comma_fraction_are_normalized_without_changing_value():
+    """[Shot N] 与 At 之间的分隔写法一并接受；逗号小数按原值规范化（不得截成 .000）。"""
+    assert "[Shot 2]: At 00:03.500" in _normalize_cut_time_format("[Shot 2]: At 3.5s, cut")
+    assert "[Shot 2] - At 00:03.500" in _normalize_cut_time_format("[Shot 2] - At 3.5s, cut")
+    assert "[Shot 2] — At 00:03.500" in _normalize_cut_time_format("[Shot 2] — At 3.5s, cut")
+    assert "[Shot 2] (At 00:03.500) cut" in _normalize_cut_time_format("[Shot 2] (At 3.5s) cut")
+    assert "**[Shot 2]** At 00:03.500" in _normalize_cut_time_format("**[Shot 2]** At 3.5s, cut")
+    assert "[Shot 2] At 00:03.500, cut" in _normalize_cut_time_format("[Shot 2] At 00:03,500, cut")
+    assert _normalize_cut_time_format("[Shot 2] At 00:03, cut") == "[Shot 2] At 00:03.000, cut"
+
+
+def test_normalized_separator_variants_pass_validation():
+    for raw in (
+        "[Shot 2]: At 3.5s, the camera cuts to a teller counter.",
+        "[Shot 2] - At 3.5s, the camera cuts to a teller counter.",
+        "[Shot 2] (At 3.5s) the camera cuts to a teller counter.",
+        "**[Shot 2]** At 3.5s, the camera cuts to a teller counter.",
+        "[Shot 2] At 00:03,500, the camera cuts to a teller counter.",
+    ):
+        fixed = _normalize_cut_time_format(_t2va(raw))
+        assert _validate_h3_prompt(fixed, "T2VA", 8, picture_count=0) == [], raw
+
+
+def test_header_and_section_shot_mentions_are_not_shot_headers():
+    """对齐声明与 Ref2VA 段落里的 [Shot N] 是引用，不是缺切点的镜头头（官方 ref-en 句式）。"""
+    fl2va_header = (
+        "How the reference pictures align with the target video — <Picture 1> (from [Shot 1]) "
+        "aligns with the 0.00-second mark of the target video; <Picture 2> (from [Shot 2]) "
+        "aligns with the 8.00-second mark of the target video.\n\n"
+    )
+    l2va_header = (
+        "How the reference pictures align with the target video — <Picture 1> (from [Shot 2]) "
+        "aligns with the 8.00-second mark of the target video.\n\n"
+    )
+    shots = "[Shot 2] At 00:05.000, the camera cuts to a close-up of the counter. The video ends at 8.00 seconds."
+    for mode, header, pictures in (("FL2VA", fl2va_header, 2), ("L2VA", l2va_header, 1)):
+        violations = _validate_h3_prompt(header + _t2va(shots), mode, 8, picture_count=pictures)
+        assert not any("cut time" in item for item in violations), (mode, violations)
+
+    ref2va = (
+        "subject_definitions:\n<Subject 1> is the man in <Picture 1>.\n\n"
+        "summary:\nA man speaks in a bank hall.\n\n"
+        "retention_analysis:\n<Subject 1> (appears in [Shot 1], [Shot 2]): fully_preserved - dark suit.\n"
+        "<Subject 2> (appears in [Shot 1], [Shot 2]): fully_preserved - bank hall.\n\n"
+        "detailed_description:\n[Shot 1] A man stands in a bank hall for 8 seconds. "
+        "[Shot 2] At 00:05.000, the camera cuts to a close-up of the counter.\n\n"
+        "overall_soundscape: Quiet room tone.\n\nnon_diegetic_music: N/A\n"
+    )
+    violations = _validate_h3_prompt(ref2va, "Ref2VA", 8, picture_count=1)
+    assert not any("cut time" in item for item in violations), violations
+
+
+def test_body_shot_header_without_cut_time_is_still_rejected():
+    """正文里的镜头头确实缺切点（含字面 At MM:SS.mmm）仍判违规，即便头部也引用了 [Shot 2]。"""
+    header = (
+        "How the reference pictures align with the target video — <Picture 1> (from [Shot 1]) "
+        "aligns with the 0.00-second mark of the target video; <Picture 2> (from [Shot 2]) "
+        "aligns with the 8.00-second mark of the target video.\n\n"
+    )
+    for body in (
+        "[Shot 2] The camera cuts to a counter.",
+        "[Shot 2] At MM:SS.mmm, the camera cuts to a counter.",
+    ):
+        violations = _validate_h3_prompt(
+            _normalize_cut_time_format(header + _t2va(body)), "FL2VA", 8, picture_count=2,
+        )
+        missing = [item for item in violations if "缺少严格递增的 cut time" in item]
+        assert len(missing) == 1, violations
+
+
 def test_normalization_keeps_first_shot_timestamp_and_missing_cut_points():
     first_shot = "[Shot 1] At 00:00.000 opens"
     assert _normalize_cut_time_format(first_shot) == first_shot

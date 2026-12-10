@@ -59,7 +59,7 @@ def _patch_agent(monkeypatch, agent, seen, images_calls):
     """把 LLM/grounding 换掉，只记录“每条目解析出的模式”与“实际提交给 VLM 的图”。"""
 
     async def fake_rewrite_one(segment, mode, system_prompt, guide, llm_model, sections,
-                               picture_count=None):
+                               picture_count=None, **kwargs):
         seen[segment["id"]] = mode
         return "改写结果", [], "", None
 
