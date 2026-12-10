@@ -35,6 +35,7 @@ from core.script_errors import (
     StoryboardIncompleteError,
 )
 from core.grounding_cache import grounding_cache
+from core.identity import is_admin_login
 from core.observability import call_context
 from core.language import language_from_meta, resolve_language
 from core.persistence_service import PersistenceService
@@ -1516,6 +1517,72 @@ class WorkflowEngine:
             raise KeyError(f"Session not found: {session_id}")
         artifact = self._view_dict(state)["artifacts"].get(stage)
         return copy.deepcopy(artifact) if artifact is not None else None
+
+    def refresh_existing_generation_config(self, session_id: str) -> Optional[WorkflowState]:
+        """对外入口：把当前全局模型/资源池配置刷新到既有会话。
+
+        由 API 的执行/干预入口调用；正在执行的阶段跳过，避免热替换正在
+        进行的模型请求。管理员会话保留自己的临时覆盖。
+        """
+        state = self.get_state(session_id)
+        return self._refresh_generation_config_for_existing_session(session_id, state)
+
+    def _refresh_generation_config_for_existing_session(
+        self, session_id: str, state: Optional[WorkflowState]
+    ) -> Optional[WorkflowState]:
+        """把当前管理员全局模型/资源池配置刷新到既有非管理员会话。
+
+        只在阶段/干预开始前刷新，不热改正在执行的阶段；用户可编辑的
+        style/ratio/resolution/mode/concurrency 保持会话原值。管理员会话保留
+        自己的临时覆盖，不自动刷新。
+        """
+        if state is None or not state.owner or is_admin_login(state.owner):
+            return state
+        state.meta = state.meta or {}
+        running_status = any(
+            str(status) == "running" for status in (state.status or {}).values()
+        )
+        running_execution = any(
+            isinstance(record, dict) and str(record.get("status") or "") == "running"
+            for record in (state.executions or {}).values()
+        )
+        if running_status or running_execution:
+            # 运行中的阶段已在执行开始时固定输入；等下一次阶段/重跑再刷新。
+            return state
+        from api.generation_defaults import (
+            ADMIN_MANAGED_GENERATION_KEYS,
+            resolve_generation_defaults,
+        )
+
+        defaults = resolve_generation_defaults()
+        model_keys = {
+            "llm_model", "vlm_model", "image_t2i_model", "image_it2i_model",
+            "video_model", "video_first_frame_model",
+            "video_start_end_model", "video_reference_model",
+        }
+        # 空全局值不覆盖会话：未完成的模型配置或空资源池不能把既有任务降级。
+        preserve_if_empty = model_keys | {
+            "video_profile_id", "video_duration", "video_fps", "video_short_edge",
+        }
+        updates: Dict[str, Any] = {}
+        for key in ADMIN_MANAGED_GENERATION_KEYS:
+            if key not in defaults:
+                continue
+            value = defaults.get(key)
+            if key in preserve_if_empty and not str(value or "").strip():
+                continue
+            if state.meta.get(key) != value:
+                updates[key] = value
+        if not updates:
+            return state
+        logger.info(
+            "refresh existing session generation config session=%s owner=%s keys=%s",
+            session_id,
+            state.owner,
+            sorted(updates),
+        )
+        self.update_session_meta(session_id, updates, tuple(updates))
+        return self.get_state(session_id) or state
 
     def update_session_meta(self, session_id: str, updates: Dict[str, Any], allowed_keys: tuple[str, ...]) -> Dict[str, Any]:
         """Update session-level generation settings through one committed change."""

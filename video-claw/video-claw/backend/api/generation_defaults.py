@@ -1,10 +1,9 @@
 """全局生成配置的解析与权限收口。
 
 非管理员不能通过请求参数改写生成配置：创建项目时使用 config.yaml 的
-models/generation 快照；阶段执行与干预时剥离生成字段，让会话 meta 生效；
-Pipeline 创建任务时按管线语义套用全局默认。
-
-管理员保留请求值优先的既有行为。
+models/generation 快照；阶段执行与干预时剥离生成字段，并在下一次阶段
+开始前把管理员统一管理的模型/资源池字段刷新到既有会话（正在执行的阶段
+不热替换）。管理员保留请求值优先的既有行为。
 """
 from __future__ import annotations
 
@@ -46,6 +45,12 @@ USER_EDITABLE_GENERATION_KEYS = frozenset(
         "video_generation_mode",
         "enable_concurrency",
     }
+)
+
+# 管理员统一管理、可在既有会话下一次阶段执行前刷新到会话 meta 的字段。
+# 用户可编辑的 style/ratio/resolution/mode/concurrency 不在此列，避免覆盖会话选择。
+ADMIN_MANAGED_GENERATION_KEYS = frozenset(
+    GENERATION_CONFIG_KEYS - USER_EDITABLE_GENERATION_KEYS
 )
 
 _VIDEO_MODE_FIELD = {

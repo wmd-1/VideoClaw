@@ -218,3 +218,156 @@ def test_pika_resolution_buckets_cover_native_resolutions_and_ratios():
     assert video_size("3:2", "768P") == "1152x768"
     assert video_size("21:9", "768P") == "1536x672"
     assert video_size("9:21", "768P") == "672x1536"
+
+
+def test_existing_non_admin_session_refreshes_admin_managed_config(monkeypatch):
+    _set_global_generation(monkeypatch)
+    workflow_engine.create_session(
+        "refresh_sid",
+        {
+            "idea": "x",
+            "style": "comic-book",
+            "video_ratio": "9:16",
+            "video_resolution": "480P",
+            "enable_concurrency": False,
+            "llm_model": "old-llm",
+            "image_t2i_model": "old-t2i",
+            "video_generation_mode": "first_frame",
+            "video_dispatch_mode": "manual",
+            "video_profile_id": "old-pool",
+        },
+        owner="alice",
+    )
+
+    workflow_engine.refresh_existing_generation_config("refresh_sid")
+    state = workflow_engine.get_state("refresh_sid")
+
+    assert state is not None
+    # 管理员管理字段在下一次阶段执行前刷新
+    assert state.meta["llm_model"] == "global-llm"
+    assert state.meta["image_t2i_model"] == "global-t2i"
+    assert state.meta["video_dispatch_mode"] == "auto"
+    assert state.meta["video_profile_id"] == "pool-a"
+    # 用户可编辑的会话选择不被覆盖
+    assert state.meta["style"] == "comic-book"
+    assert state.meta["video_ratio"] == "9:16"
+    assert state.meta["video_resolution"] == "480P"
+    assert state.meta["video_generation_mode"] == "first_frame"
+    assert state.meta["enable_concurrency"] is False
+
+
+def test_existing_admin_session_keeps_session_overrides(monkeypatch):
+    _set_global_generation(monkeypatch)
+    workflow_engine.create_session(
+        "refresh_admin_sid",
+        {"idea": "x", "llm_model": "admin-session-llm"},
+        owner="admin",
+    )
+
+    workflow_engine.refresh_existing_generation_config("refresh_admin_sid")
+    state = workflow_engine.get_state("refresh_admin_sid")
+    assert state is not None
+    assert state.meta["llm_model"] == "admin-session-llm"
+
+
+
+def test_refresh_skips_running_session(monkeypatch):
+    _set_global_generation(monkeypatch)
+    workflow_engine.create_session(
+        "refresh_running_sid",
+        {"idea": "x", "llm_model": "old-llm", "video_profile_id": "old-pool"},
+        owner="alice",
+    )
+
+    def mark_running(state):
+        state.status["script_generation"] = "running"
+
+    workflow_engine._mutate("refresh_running_sid", mark_running)
+    workflow_engine.refresh_existing_generation_config("refresh_running_sid")
+    state = workflow_engine.get_state("refresh_running_sid")
+
+    assert state is not None
+    assert state.meta["llm_model"] == "old-llm"
+    assert state.meta["video_profile_id"] == "old-pool"
+
+
+def test_refresh_preserves_empty_global_model_and_profile(monkeypatch):
+    _set_global_generation(monkeypatch)
+    monkeypatch.setattr(settings, "LLM_MODEL", "")
+    monkeypatch.setattr(settings, "VIDEO_PROFILE_ID", "")
+    monkeypatch.setattr(settings, "VIDEO_DURATION", None)
+    monkeypatch.setattr(settings, "VIDEO_FPS", None)
+    workflow_engine.create_session(
+        "refresh_empty_sid",
+        {
+            "idea": "x",
+            "llm_model": "old-llm",
+            "video_profile_id": "old-pool",
+            "video_duration": 12,
+            "video_fps": 30,
+            "video_short_edge": 720,
+        },
+        owner="alice",
+    )
+
+    workflow_engine.refresh_existing_generation_config("refresh_empty_sid")
+    state = workflow_engine.get_state("refresh_empty_sid")
+
+    assert state is not None
+    assert state.meta["llm_model"] == "old-llm"
+    assert state.meta["video_profile_id"] == "old-pool"
+    assert state.meta["video_duration"] == 12
+    assert state.meta["video_fps"] == 30
+    assert state.meta["video_short_edge"] == 720
+
+
+def test_refresh_skips_execution_record_running(monkeypatch):
+    from core.orchestrator import WorkflowState
+
+    state = WorkflowState("refresh_exec_sid")
+    state.owner = "alice"
+    state.meta = {"llm_model": "old-llm", "video_profile_id": "old-pool"}
+    state.executions = {"script_generation": {"status": "running"}}
+
+    refreshed = workflow_engine._refresh_generation_config_for_existing_session("refresh_exec_sid", state)
+
+    assert refreshed is state
+    assert state.meta["llm_model"] == "old-llm"
+    assert state.meta["video_profile_id"] == "old-pool"
+
+
+def test_non_admin_execute_refreshes_existing_session_via_api(client, monkeypatch):
+    from api.routers import workflow as workflow_router
+
+    _set_global_generation(monkeypatch)
+
+    def fake_prepare(session_id, stage, body):
+        state = workflow_engine.get_state(session_id)
+        return state, {"stage": stage, **body}
+
+    monkeypatch.setattr(workflow_engine, "prepare_stage_execution", fake_prepare)
+    monkeypatch.setattr(
+        workflow_router, "_preflight_reference_mode_dependency", lambda *a, **k: None, raising=False
+    )
+    monkeypatch.setattr(workflow_router, "_require_model_fields", lambda *a, **k: None)
+    monkeypatch.setattr(workflow_router, "_preflight_stage_models", lambda *a, **k: None)
+    monkeypatch.setattr(workflow_router, "make_cancellation", lambda *a, **k: (lambda: False, None))
+    monkeypatch.setattr(workflow_router, "make_progress_channel", lambda: (None, None, None))
+    monkeypatch.setattr(workflow_router, "stream_workflow_task", lambda **k: iter([b"ok"]))
+
+    workflow_engine.create_session(
+        "refresh_api_sid",
+        {"idea": "x", "llm_model": "old-llm", "video_ratio": "9:16"},
+        owner="alice",
+    )
+    response = client.post(
+        "/api/project/refresh_api_sid/execute/script_generation",
+        headers=_headers("alice"),
+        json={},
+    )
+
+    assert response.status_code == 200, response.text
+    state = workflow_engine.get_state("refresh_api_sid")
+    assert state is not None
+    assert state.meta["llm_model"] == "global-llm"
+    assert state.meta["video_ratio"] == "9:16"

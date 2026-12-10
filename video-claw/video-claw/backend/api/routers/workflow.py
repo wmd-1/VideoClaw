@@ -935,6 +935,9 @@ async def execute_stage(
         # 非管理员在阶段执行时不得覆盖创建时的生成配置快照。
         body = strip_generation_fields(body)
 
+    # 既有非管理员会话在每次阶段开始前刷新管理员统一管理的模型/资源池配置；
+    # 正在执行的阶段由引擎自行跳过，避免热替换进行中的请求。
+    await run_in_threadpool(workflow_engine.refresh_existing_generation_config, session_id)
     state, input_data = await _engine_call(workflow_engine.prepare_stage_execution, session_id, stage, body)
     # 生成模式以会话 meta 为唯一权威：管理员 body 也不得覆盖，避免绕过模式闸/健康检查。
     input_data["video_generation_mode"] = _authoritative_session_mode(state)
@@ -1206,6 +1209,7 @@ async def intervene(
                 workflow_engine.update_session_meta, session_id, preference_updates,
                 tuple(preference_updates.keys()),
             )
+    await run_in_threadpool(workflow_engine.refresh_existing_generation_config, session_id)
     state, input_data = await _engine_call(
         workflow_engine.prepare_intervention_execution,
         session_id=session_id,
