@@ -351,7 +351,7 @@ u1 completed -> next grants: [u2]
 if (payload.dispatch_stopped || !payload.dispatch_enabled) {
   setDispatchNotice('视频资源拥堵，请稍后再试');
 } else if (!payload.profiles.some(p => p.dispatchable)) {
-  setDispatchNotice('暂无就绪的视频资源池；自动模式会提示配置引导。');
+  setDispatchNotice('暂无就绪的视频生成模型，请稍后刷新重试');
 } else {
   setDispatchNotice('');
 }

@@ -1,5 +1,5 @@
 export const DISPATCH_CONGESTION_TEXT = '视频资源拥堵，请稍后再试';
-export const DISPATCH_CONFIG_GUIDANCE = '暂无就绪的视频资源池；自动模式会提示配置引导。';
+export const DISPATCH_CONFIG_GUIDANCE = '暂无就绪的视频生成模型，请稍后刷新重试';
 
 /**
  * 视频资源池提示的纯函数判定，顺序必须与规格一致：
