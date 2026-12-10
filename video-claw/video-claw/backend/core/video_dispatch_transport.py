@@ -213,10 +213,16 @@ class CustomVideoTransport(DispatchTransport):
             payload = checker.get_job(remote_id)
             status = payload.get("status") if isinstance(payload, dict) else None
             return job_terminal_state(status) == "success"
-        except httpx.HTTPStatusError:
+        except httpx.HTTPStatusError as exc:
             # 删除/404只代表作业API状态，不证明计算排空。
+            logger.warning(
+                "managed cancel unconfirmed remote=%s status=%s",
+                remote_id,
+                getattr(getattr(exc, "response", None), "status_code", "?"),
+            )
             return False
         except Exception:  # noqa: BLE001 - 查询不到终态时保持持槽
+            logger.warning("managed cancel check failed remote=%s", remote_id, exc_info=True)
             return False
         finally:
             _close(checker)

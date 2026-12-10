@@ -315,6 +315,40 @@ class FakeTransport:
         return self.remote.cancel_confirmed
 
 
+class FakeDrainProbe:
+    """取消排空用的 metrics 探针；epoch 默认为门槛之后的新观测。"""
+
+    def __init__(
+        self,
+        *,
+        state: str = "busy",
+        coverage: str = "complete",
+        epoch_offset: float = 1.0,
+    ) -> None:
+        self.state = state
+        self.coverage = coverage
+        self.epoch_offset = epoch_offset
+        self.calls: List[Dict[str, Any]] = []
+
+    def tick(self, instances, waiting: bool = False) -> None:
+        return None
+
+    def probe(self, instance, *, waiting=False, on_demand=False, after_epoch=None):
+        self.calls.append(
+            {
+                "instance_id": instance.instance_id,
+                "waiting": waiting,
+                "on_demand": on_demand,
+                "after_epoch": after_epoch,
+            }
+        )
+        return SimpleNamespace(
+            state=self.state,
+            coverage=self.coverage,
+            epoch=float(after_epoch or 0) + self.epoch_offset,
+        )
+
+
 def _two_slot_setup(**kwargs):
     data = _pool_data(
         instances=[
@@ -1323,6 +1357,214 @@ def test_queue_timeout_and_pool_offline_fail_without_post():
     assert offline_service._repo.list_active_attempts() == []
 
 
+def test_cancelled_attempt_waits_for_metrics_idle_without_polling_remote():
+    class DrainProbe:
+        def __init__(self) -> None:
+            self.state = "busy"
+            self.calls = 0
+
+        def tick(self, instances, waiting=False):
+            return None
+
+        def probe(self, instance, *, waiting=False, on_demand=False, after_epoch=None):
+            self.calls += 1
+            return SimpleNamespace(
+                state=self.state,
+                coverage="complete",
+                epoch=float(after_epoch) + 1,
+            )
+
+    data = _pool_data(
+        instances=[_instance("i1", "gpu-1")],
+        profiles=[_profile("p1", ["i1"])],
+    )
+    probe = DrainProbe()
+    service = _service(data, probe_service=probe)
+    _qualify(service._repo, data)
+    result = _enqueue(
+        service, owner="a", batch_id="cancel-drain", snapshot=_snapshot(["i1"])
+    )
+    job_id = result.jobs[0]["job_id"]
+    remote = FakeRemote()
+    assert service.dispatch_once(remote.factory).posts == 1
+    assert service._repo.mark_job_cancel_requested(job_id)
+
+    polls_before = len(remote.poll_calls)
+    service.reconcile_once(remote.factory)
+    assert len(remote.poll_calls) == polls_before  # 不再 GET /v1/videos/<id>
+    assert service._repo.count_inflight() == 1
+
+    probe.state = "idle"
+    report = service.reconcile_once(remote.factory)
+    assert len(remote.poll_calls) == polls_before
+    assert service._repo.count_inflight() == 0
+    assert service._repo.get_job(job_id)["state"] == "cancelled"
+    assert service._repo.latest_attempt(job_id)["submission_state"] == "terminal"
+    assert any(
+        event["kind"] == "cancelled" and event.get("reason") == "metrics_idle"
+        for event in report.events
+    )
+
+
+def test_cancelled_attempt_without_probe_quarantines_without_polling():
+    data, service = _two_slot_setup()
+    result = _enqueue(
+        service, owner="a", batch_id="cancel-no-probe", snapshot=_snapshot(["i1"])
+    )
+    job_id = result.jobs[0]["job_id"]
+    remote = FakeRemote()
+    assert service.dispatch_once(remote.factory).posts == 1
+    assert service._repo.mark_job_cancel_requested(job_id)
+
+    polls_before = len(remote.poll_calls)
+    service.reconcile_once(remote.factory)
+    assert len(remote.poll_calls) == polls_before
+    attempt = service._repo.latest_attempt(job_id)
+    assert attempt["submission_state"] == "unknown"
+    assert attempt["error_json"]["reason"] == "cancel_drain_probe_missing"
+    assert service._repo.list_active_slots()[0]["quarantine_reason"] == "cancel_drain_probe_missing"
+    assert service._repo.count_inflight() == 1
+
+
+def test_cancel_drain_requires_fresh_complete_idle_and_records_waiting():
+    class SequenceProbe:
+        def __init__(self, observations) -> None:
+            self.observations = list(observations)
+            self.calls = 0
+
+        def tick(self, instances, waiting=False):
+            return None
+
+        def probe(self, instance, *, waiting=False, on_demand=False, after_epoch=None):
+            self.calls += 1
+            item = self.observations.pop(0)
+            if item == "none":
+                return None
+            epoch = float(after_epoch) - 1 if item == "stale" else float(after_epoch) + 1
+            if item == "stale":
+                return SimpleNamespace(state="idle", coverage="complete", epoch=epoch)
+            if item == "partial":
+                return SimpleNamespace(state="idle", coverage="partial", epoch=epoch)
+            if item == "unknown":
+                return SimpleNamespace(state="unreachable", coverage="none", epoch=epoch)
+            return SimpleNamespace(state="idle", coverage="complete", epoch=epoch)
+
+    data = _pool_data(
+        instances=[_instance("i1", "gpu-1")],
+        profiles=[_profile("p1", ["i1"])],
+    )
+    probe = SequenceProbe(["none", "stale", "partial", "unknown", "idle"])
+    service = _service(data, probe_service=probe)
+    _qualify(service._repo, data)
+    result = _enqueue(
+        service, owner="a", batch_id="cancel-sequence", snapshot=_snapshot(["i1"])
+    )
+    job_id = result.jobs[0]["job_id"]
+    remote = FakeRemote()
+    assert service.dispatch_once(remote.factory).posts == 1
+    assert service._repo.mark_job_cancel_requested(job_id)
+
+    polls_before = len(remote.poll_calls)
+    for _ in range(4):
+        service.reconcile_once(remote.factory)
+        assert len(remote.poll_calls) == polls_before
+        assert service._repo.count_inflight() == 1
+    attempt = service._repo.latest_attempt(job_id)
+    assert attempt["error_json"]["reason"] == "cancel_drain_waiting"
+
+    service.reconcile_once(remote.factory)
+    assert len(remote.poll_calls) == polls_before
+    assert service._repo.count_inflight() == 0
+    assert service._repo.get_job(job_id)["state"] == "cancelled"
+
+
+def test_cancel_drain_release_conflict_keeps_slot_and_can_retry():
+    class IdleProbe:
+        def tick(self, instances, waiting=False):
+            return None
+
+        def probe(self, instance, *, waiting=False, on_demand=False, after_epoch=None):
+            return SimpleNamespace(
+                state="idle", coverage="complete", epoch=float(after_epoch) + 1
+            )
+
+    data = _pool_data(
+        instances=[_instance("i1", "gpu-1")],
+        profiles=[_profile("p1", ["i1"])],
+    )
+    service = _service(data, probe_service=IdleProbe())
+    _qualify(service._repo, data)
+    result = _enqueue(
+        service, owner="a", batch_id="cancel-release-conflict", snapshot=_snapshot(["i1"])
+    )
+    job_id = result.jobs[0]["job_id"]
+    remote = FakeRemote()
+    assert service.dispatch_once(remote.factory).posts == 1
+    assert service._repo.mark_job_cancel_requested(job_id)
+
+    original_release = service._release
+    service._release = lambda attempt: False
+    report = service.reconcile_once(remote.factory)
+    assert service._repo.count_inflight() == 1
+    assert any(
+        event["kind"] == "cancel_drain_release_conflict"
+        for event in report.events
+    )
+
+    service._release = original_release
+    service.reconcile_once(remote.factory)
+    assert service._repo.count_inflight() == 0
+    assert service._repo.get_job(job_id)["state"] == "cancelled"
+
+
+def test_force_release_all_cancels_jobs_releases_slots_and_stops_polling():
+    data = _pool_data(
+        instances=[_instance("i1", "gpu-1")],
+        profiles=[_profile("p1", ["i1"])],
+    )
+    service = _service(data)
+    _qualify(service._repo, data)
+    result = _enqueue(
+        service, owner="a", batch_id="force-all", items=2, snapshot=_snapshot(["i1"])
+    )
+    remote = FakeRemote()
+    assert service.dispatch_once(remote.factory).posts == 1
+    active = service._repo.list_active_slots()
+    assert len(active) == 1
+    active_job_id = str(active[0]["job_id"])
+    assert service._repo.quarantine_slot(
+        resource_key="gpu-1", reason="test_quarantine"
+    )
+
+    polls_before = len(remote.poll_calls)
+    summary = service.force_release_all(reason="维护窗口强制释放", actor="admin")
+
+    assert summary["force_released"] is True
+    assert summary["reason"] == "operator_force_released"
+    assert summary["jobs_cancelled"] == 2
+    assert summary["slots_released"] == 1
+    assert service._repo.count_inflight() == 0
+    assert service._repo.count_quarantined() == 0
+    assert service._repo.count_queued() == 0
+    assert service._repo.list_active_slots() == []
+    for item in result.jobs:
+        job = service._repo.get_job(item["job_id"])
+        assert job["state"] == "cancelled"
+        assert job["cancel_requested"] is True
+        assert job["error_json"]["error_code"] == "operator_force_released"
+    attempt = service._repo.latest_attempt(active_job_id)
+    assert attempt["submission_state"] == "terminal"
+    assert attempt["error_json"]["reason"] == "operator_force_released"
+
+    # active attempt 已清空，reconcile 不再 GET 远端。
+    service.reconcile_once(remote.factory)
+    assert len(remote.poll_calls) == polls_before
+
+    again = service.force_release_all(reason="重复操作", actor="admin")
+    assert again["jobs_cancelled"] == 0
+    assert again["slots_released"] == 0
+
+
 def test_enqueue_fail_closed_when_pool_config_broken_after_last_good_snapshot():
     data = _pool_data(
         instances=[_instance("i1", "gpu-1")],
@@ -1475,8 +1717,14 @@ def test_cancel_queued_job_never_posts():
     assert service.dispatch_once(remote.factory).posts == 0
 
 
-def test_cancel_submitted_keeps_slot_until_remote_finishes():
-    data, service = _two_slot_setup()
+def test_cancel_submitted_keeps_slot_until_metrics_idle_without_poll():
+    data = _pool_data(
+        instances=[_instance("i1", "gpu-1")],
+        profiles=[_profile("p1", ["i1"])],
+    )
+    probe = FakeDrainProbe(state="busy")
+    service = _service(data, probe_service=probe)
+    _qualify(service._repo, data)
     result = _enqueue(service, items=1, snapshot=_snapshot(["i1"]))
     job_id = result.jobs[0]["job_id"]
     remote = FakeRemote()
@@ -1487,8 +1735,17 @@ def test_cancel_submitted_keeps_slot_until_remote_finishes():
     assert len(remote.cancel_calls) == 1
     assert service._repo.count_inflight() == 1
 
+    polls_before = len(remote.poll_calls)
     remote.poll_state = "success"
     service.reconcile_once(remote.factory)
+    # 取消后不再 GET 远端 job；远端即使已完成也不下载。
+    assert len(remote.poll_calls) == polls_before
+    assert service._repo.count_inflight() == 1
+    assert remote.download_calls == []
+
+    probe.state = "idle"
+    service.reconcile_once(remote.factory)
+    assert len(remote.poll_calls) == polls_before
     assert service._repo.count_inflight() == 0
     assert service._repo.get_job(job_id)["state"] == "cancelled"
     assert remote.download_calls == []
@@ -1509,8 +1766,14 @@ def test_cancel_unconfirmed_keeps_slot():
     assert service._repo.count_inflight() == 1
 
 
-def test_cancel_confirmed_keeps_slot_until_remote_terminal():
-    data, service = _two_slot_setup()
+def test_cancel_confirmed_keeps_slot_until_metrics_idle():
+    data = _pool_data(
+        instances=[_instance("i1", "gpu-1")],
+        profiles=[_profile("p1", ["i1"])],
+    )
+    probe = FakeDrainProbe(state="busy")
+    service = _service(data, probe_service=probe)
+    _qualify(service._repo, data)
     result = _enqueue(service, items=1, snapshot=_snapshot(["i1"]))
     job_id = result.jobs[0]["job_id"]
     remote = FakeRemote()
@@ -1522,18 +1785,28 @@ def test_cancel_confirmed_keeps_slot_until_remote_terminal():
     assert attempt["submission_state"] == "cancelled"
     assert service._repo.count_inflight() == 1
 
+    polls_before = len(remote.poll_calls)
     remote.poll_state = "failure"
-    service.reconcile_once(remote.factory)
+    report = service.reconcile_once(remote.factory)
+    # 已确认取消也不再看远端失败：失败/404 不是排空证明。
+    assert len(remote.poll_calls) == polls_before
+    assert report.quarantined == 0
     assert service._repo.count_inflight() == 1
-    assert service._repo.count_quarantined() == 1
-    remote.drain_confirmed = True
+
+    probe.state = "idle"
     service.reconcile_once(remote.factory)
     assert service._repo.count_inflight() == 0
     assert service._repo.get_job(job_id)["state"] == "cancelled"
 
 
-def test_cancel_after_authorization_allows_one_post_then_reconciles():
-    data, service = _two_slot_setup()
+def test_cancel_after_authorization_allows_one_post_then_drains_by_metrics():
+    data = _pool_data(
+        instances=[_instance("i1", "gpu-1")],
+        profiles=[_profile("p1", ["i1"])],
+    )
+    probe = FakeDrainProbe(state="busy")
+    service = _service(data, probe_service=probe)
+    _qualify(service._repo, data)
     result = _enqueue(service, items=1, snapshot=_snapshot(["i1"]))
     job_id = result.jobs[0]["job_id"]
     remote = FakeRemote()
@@ -1553,7 +1826,13 @@ def test_cancel_after_authorization_allows_one_post_then_reconciles():
     assert service._repo.count_inflight() == 1
     assert service._repo.get_job(job_id)["state"] == "remote_queued"
 
+    polls_before = len(remote.poll_calls)
     remote.poll_state = "success"
+    service.reconcile_once(remote.factory)
+    assert len(remote.poll_calls) == polls_before
+    assert service._repo.count_inflight() == 1
+
+    probe.state = "idle"
     service.reconcile_once(remote.factory)
     assert service._repo.count_inflight() == 0
     assert service._repo.get_job(job_id)["state"] == "cancelled"
@@ -1594,13 +1873,14 @@ def test_poll_unknown_records_diagnostic_without_resubmit():
     assert attempt["error_json"]["reason"] == "poll_unknown"
 
 
-def test_cancel_confirmed_pending_beyond_grace_quarantines():
+def test_cancel_confirmed_busy_metrics_beyond_grace_keeps_waiting():
     clock = Clock()
     data = _pool_data(
         instances=[_instance("i1", "gpu-1")],
         profiles=[_profile("p1", ["i1"])],
     )
-    service = _service(data, clock=clock)
+    probe = FakeDrainProbe(state="busy")
+    service = _service(data, clock=clock, probe_service=probe)
     _qualify(service._repo, data)
     result = _enqueue(service, items=1, snapshot=_snapshot(["i1"]))
     job_id = result.jobs[0]["job_id"]
@@ -1610,27 +1890,34 @@ def test_cancel_confirmed_pending_beyond_grace_quarantines():
 
     clock.value += 301
     remote.poll_state = "pending"
+    polls_before = len(remote.poll_calls)
     report = service.reconcile_once(remote.factory)
 
-    assert report.quarantined == 1
+    # 超过 grace 也不回退远端轮询/超时释放：继续等待 metrics。
+    assert len(remote.poll_calls) == polls_before
+    assert report.quarantined == 0
     assert service._repo.count_inflight() == 1
     assert service._repo.get_job(job_id)["state"] == "reconciling"
+    attempt = service._repo.latest_attempt(job_id)
+    assert attempt["error_json"]["reason"] == "cancel_drain_waiting"
+    assert attempt["error_json"]["state"] == "busy"
     with database.get_pool().connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT quarantine_reason FROM video_resource_slots WHERE resource_key = %s",
                 ("gpu-1",),
             )
-            assert cur.fetchone()["quarantine_reason"] == "cancel_confirmed_pending"
+            assert cur.fetchone()["quarantine_reason"] is None
 
 
-def test_cancel_confirmed_unknown_beyond_grace_quarantines():
+def test_cancel_confirmed_unreachable_metrics_beyond_grace_keeps_waiting():
     clock = Clock()
     data = _pool_data(
         instances=[_instance("i1", "gpu-1")],
         profiles=[_profile("p1", ["i1"])],
     )
-    service = _service(data, clock=clock)
+    probe = FakeDrainProbe(state="unreachable", coverage="none")
+    service = _service(data, clock=clock, probe_service=probe)
     _qualify(service._repo, data)
     result = _enqueue(service, items=1, snapshot=_snapshot(["i1"]))
     job_id = result.jobs[0]["job_id"]
@@ -1640,20 +1927,25 @@ def test_cancel_confirmed_unknown_beyond_grace_quarantines():
 
     clock.value += 301
     remote.poll_state = "unknown"
+    polls_before = len(remote.poll_calls)
     report = service.reconcile_once(remote.factory)
 
-    assert report.quarantined == 1
+    assert len(remote.poll_calls) == polls_before
+    assert report.quarantined == 0
     assert service._repo.count_inflight() == 1
     assert service._repo.get_job(job_id)["state"] == "reconciling"
     attempt = service._repo.latest_attempt(job_id)
     assert attempt["submission_state"] == "cancelled"
+    assert attempt["error_json"]["reason"] == "cancel_drain_waiting"
+    assert attempt["error_json"]["state"] == "unreachable"
+    assert attempt["error_json"]["coverage"] == "none"
     with database.get_pool().connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT quarantine_reason FROM video_resource_slots WHERE resource_key = %s",
                 ("gpu-1",),
             )
-            assert cur.fetchone()["quarantine_reason"] == "cancel_confirmed_pending"
+            assert cur.fetchone()["quarantine_reason"] is None
 
 
 def test_download_factory_failure_retries_and_fails_download():

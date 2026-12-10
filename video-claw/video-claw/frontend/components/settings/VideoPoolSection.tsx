@@ -185,6 +185,24 @@ export default function VideoPoolSection({ isAdmin }: { isAdmin: boolean }) {
     }
   };
 
+  const forceReleaseAll = async () => {
+    const active = diagnostics?.active_slots?.length || 0;
+    const quarantined = diagnostics?.quarantined?.length || 0;
+    const confirmed = window.confirm(
+      `强制取消并释放全部视频任务？\n活动槽 ${active}、隔离槽 ${quarantined}。\n本地立即停止轮询；远端任务可能继续运行，需要时可重启远端模型服务。`
+    );
+    if (!confirmed) return;
+    const result = await action('/api/video/resources/force-release-all', {
+      confirmed: true,
+      reason: '管理员在设置页强制释放全部视频任务',
+    });
+    if (result) {
+      setMessage(
+        `已强制释放：作业 ${result.jobs_cancelled ?? 0}，attempt ${result.attempts_terminal ?? 0}，槽位 ${result.slots_released ?? 0}；本地轮询已停止`
+      );
+    }
+  };
+
   return (
     <section className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">
       <div className="mb-3 flex items-center justify-between gap-3">
@@ -334,6 +352,7 @@ export default function VideoPoolSection({ isAdmin }: { isAdmin: boolean }) {
           <div className="flex flex-wrap gap-2">
             <button disabled={!isAdmin || !!busy} onClick={() => void action('/api/video/dispatch/stop')} className="inline-flex items-center gap-1 rounded-lg bg-amber-50 px-3 py-1.5 text-xs text-amber-700"><Pause className="h-3.5 w-3.5" />停用新派发</button>
             <button disabled={!isAdmin || !!busy} onClick={() => void action('/api/video/dispatch/resume')} className="inline-flex items-center gap-1 rounded-lg bg-green-50 px-3 py-1.5 text-xs text-green-700"><Play className="h-3.5 w-3.5" />恢复派发</button>
+            <button disabled={!isAdmin || !!busy} onClick={() => void forceReleaseAll()} className="inline-flex items-center gap-1 rounded-lg bg-red-50 px-3 py-1.5 text-xs text-red-700 disabled:opacity-50"><AlertTriangle className="h-3.5 w-3.5" />强制释放全部</button>
             <button disabled={!isAdmin || !!busy} onClick={() => void action('/api/video/resources/deleting/reconcile')} className="rounded-lg bg-gray-100 px-3 py-1.5 text-xs text-gray-600">删除中恢复</button>
           </div>
           <label className="flex flex-col gap-1">

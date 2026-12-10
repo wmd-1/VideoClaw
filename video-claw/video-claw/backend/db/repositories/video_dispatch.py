@@ -428,6 +428,16 @@ class VideoDispatchRepo:
                     (jsonb({"reason": reason, "detail": error}), attempt_id),
                 )
 
+    def record_attempt_error(self, *, attempt_id: str, error: Any) -> None:
+        """只更新 attempt 诊断 error_json，不改变 submission_state。"""
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE video_dispatch_attempts SET error_json = %s "
+                    "WHERE attempt_id = %s",
+                    (jsonb(error), attempt_id),
+                )
+
     def mark_attempt_terminal(self, *, attempt_id: str, reason: str = "", error: Any = None) -> None:
         """已知终态也只改账本，不在这里释放槽位。"""
         with transaction() as conn:
@@ -727,6 +737,63 @@ class VideoDispatchRepo:
                     "job_id": job_id,
                     "released": True,
                 }
+
+    def force_release_all(
+        self, *, actor: str, reason: str, error_code: str = "operator_force_released"
+    ) -> Dict[str, int]:
+        """管理员强制取消全部非终态作业并清空所有槽位；不要求远端排空证据。
+
+        只改账本，不发远端取消；释放后 reconcile 不再看到 active attempt，
+        因此不会继续轮询远端 job。pending 后处理会在下一轮看到
+        cancel_requested/ cancelled 后自行丢弃。
+        """
+        released_by = str(actor or "unknown")
+        detail = str(reason or "").strip()[:300]
+        job_error = {
+            "error_code": str(error_code),
+            "reason": detail or "管理员强制释放全部视频任务",
+            "released_by": released_by,
+            "forced": True,
+            "released_at": now_ms(),
+        }
+        attempt_error = {
+            "reason": str(error_code),
+            "detail": detail,
+            "released_by": released_by,
+            "forced": True,
+        }
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE video_dispatch_jobs SET state = 'cancelled', "
+                    "cancel_requested = TRUE, error_json = %s "
+                    "WHERE state NOT IN ('succeeded', 'failed', 'cancelled') "
+                    "RETURNING job_id",
+                    (jsonb(job_error),),
+                )
+                job_ids = [str(row["job_id"]) for row in cur.fetchall()]
+                cur.execute(
+                    "UPDATE video_dispatch_attempts SET submission_state = 'terminal', "
+                    "finished_at = %s, error_json = %s "
+                    "WHERE submission_state IS DISTINCT FROM 'terminal' AND "
+                    "(job_id = ANY(%s) OR EXISTS ("
+                    "SELECT 1 FROM video_resource_slots s "
+                    "WHERE s.active_attempt_id = video_dispatch_attempts.attempt_id))",
+                    (now_ms(), jsonb(attempt_error), job_ids),
+                )
+                attempts = cur.rowcount
+                cur.execute(
+                    "UPDATE video_resource_slots SET active_attempt_id = NULL, "
+                    "token = NULL, boot_id = NULL, heartbeat_at = NULL, "
+                    "quarantine_reason = NULL "
+                    "WHERE active_attempt_id IS NOT NULL OR quarantine_reason IS NOT NULL"
+                )
+                slots = cur.rowcount
+        return {
+            "jobs_cancelled": len(job_ids),
+            "attempts_terminal": int(attempts),
+            "slots_released": int(slots),
+        }
 
     def count_quarantined(self) -> int:
         with transaction() as conn:

@@ -1311,11 +1311,17 @@ class CustomVideoClient:
         return urljoin(base, f"videos/{job_id}/content")
 
     def _cancel_job(self, job_id: str) -> None:
-        """尽力取消任务（vllm-omni 支持 DELETE；不支持时忽略）。"""
+        """尽力取消任务（vllm-omni 支持 DELETE；不支持时记录状态但不阻断）。"""
         try:
-            self._client.delete(f"/videos/{job_id}")
+            response = self._client.delete(f"/videos/{job_id}")
+            if response.status_code >= 400:
+                logger.warning(
+                    "Best-effort cancel rejected job=%s status=%s",
+                    job_id,
+                    response.status_code,
+                )
         except Exception:  # pragma: no cover - 取消失败不影响主流程
-            logger.debug("Best-effort cancel failed for job %s", job_id, exc_info=True)
+            logger.warning("Best-effort cancel failed for job %s", job_id, exc_info=True)
 
     # ── 下载 ─
 

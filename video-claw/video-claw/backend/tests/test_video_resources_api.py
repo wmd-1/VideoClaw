@@ -970,6 +970,49 @@ def test_stop_drain_resume_routes_use_runtime(client, monkeypatch):
     assert client.post("/api/video/profiles/p1/undrain", headers=admin).json()["draining"] is False
     assert calls == ["stop", "resume", ("drain", "p1")]
 
+def test_force_release_all_route_requires_admin_and_confirmation(client, monkeypatch):
+    from types import SimpleNamespace
+
+    calls = {}
+
+    def force_release_all(*, reason, actor):
+        calls.update(reason=reason, actor=actor)
+        return {
+            "force_released": True,
+            "reason": "operator_force_released",
+            "jobs_cancelled": 2,
+            "attempts_terminal": 2,
+            "slots_released": 2,
+        }
+
+    runtime = SimpleNamespace(service=SimpleNamespace(force_release_all=force_release_all))
+    monkeypatch.setattr("core.video_dispatch_runtime.get_dispatch_runtime", lambda: runtime)
+    admin = {"X-User-Login-Name": "admin"}
+
+    denied = client.post(
+        "/api/video/resources/force-release-all",
+        json={"confirmed": False, "reason": "x"},
+        headers=admin,
+    )
+    assert denied.status_code == 400
+
+    forbidden = client.post(
+        "/api/video/resources/force-release-all",
+        json={"confirmed": True, "reason": "x"},
+        headers={"X-User-Login-Name": "owner"},
+    )
+    assert forbidden.status_code == 403
+
+    ok = client.post(
+        "/api/video/resources/force-release-all",
+        json={"confirmed": True, "reason": "维护窗口"},
+        headers=admin,
+    )
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["jobs_cancelled"] == 2
+    assert calls == {"reason": "维护窗口", "actor": "admin"}
+
+
 def test_default_recommendation_and_dispatchable_state(client, monkeypatch, tmp_path):
     path = _install(monkeypatch, tmp_path)
     snapshot = load_pool_config(path)

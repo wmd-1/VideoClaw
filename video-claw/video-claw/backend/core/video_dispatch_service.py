@@ -380,6 +380,8 @@ class DispatchService:
         self._source_cursors: Dict[str, Deque[tuple[str, str]]] = {}
         self._quarantine_next_poll: Dict[str, float] = {}
         self._quarantine_poll_delay: Dict[str, float] = {}
+        self._cancel_probe_after: Dict[str, float] = {}
+        self._cancel_drain_reported: Dict[str, tuple[str, str]] = {}
         self._deleting_sources: set[tuple[str, str]] = set()
         self._waker: Optional[Callable[[], None]] = None
 
@@ -1575,6 +1577,19 @@ class DispatchService:
             attempts = self._repo.list_active_attempts()
         except DB_ERRORS as exc:
             raise DispatchUnavailable(f"调度账本不可用，已停止派发：{exc}") from exc
+        active_attempt_ids = {
+            str(item.get("attempt_id") or "") for item in attempts
+        }
+        for stale_id in (
+            set(self._cancel_probe_after)
+            | set(self._quarantine_next_poll)
+            | set(self._quarantine_poll_delay)
+        ):
+            if stale_id not in active_attempt_ids:
+                self._cancel_probe_after.pop(stale_id, None)
+                self._cancel_drain_reported.pop(stale_id, None)
+                self._quarantine_next_poll.pop(stale_id, None)
+                self._quarantine_poll_delay.pop(stale_id, None)
 
         for attempt in attempts:
             attempt_id = str(attempt.get("attempt_id") or "")
@@ -1617,6 +1632,10 @@ class DispatchService:
                     )
                 continue
             job = self._job_from_attempt(attempt)
+            if job.get("cancel_requested") and self._drain_cancelled_attempt(
+                attempt, instance, job, report
+            ):
+                continue
             transport = transport_factory(instance, job)
             try:
                 outcome = transport.poll(attempt=attempt, instance=instance, job=job)
@@ -1703,6 +1722,124 @@ class DispatchService:
                 )
             report.add("unknown", attempt_id=str(attempt.get("attempt_id")))
         return report
+
+    def _record_cancel_drain_waiting(
+        self, attempt_id: str, *, state: str = "", coverage: str = "", reason: str = ""
+    ) -> None:
+        """把等待 metrics 的原因写入 attempt 诊断，避免始终显示旧的 poll_unknown。"""
+        key = (state, coverage or reason)
+        if self._cancel_drain_reported.get(attempt_id) == key:
+            return
+        self._cancel_drain_reported[attempt_id] = key
+        try:
+            self._repo.record_attempt_error(
+                attempt_id=attempt_id,
+                error={
+                    "reason": "cancel_drain_waiting",
+                    "state": state,
+                    "coverage": coverage,
+                    "detail": reason,
+                },
+            )
+        except DB_ERRORS:
+            logger.warning(
+                "cancel drain diagnostic update failed: %s", attempt_id, exc_info=True
+            )
+
+    def _drain_cancelled_attempt(
+        self,
+        attempt: Mapping[str, Any],
+        instance: RuntimeInstance,
+        job: Mapping[str, Any],
+        report: DispatchReport,
+    ) -> bool:
+        """已取消作业不再 GET 远端 job；只用实例 metrics 空闲确认排空。"""
+        probe = getattr(self._probe_service, "probe", None)
+        if not callable(probe):
+            # 装配缺少 probe 时不能退回 transport.poll；否则取消后仍会持续 GET。
+            self._quarantine_attempt(attempt, "cancel_drain_probe_missing", report)
+            return True
+        attempt_id = str(attempt.get("attempt_id") or "")
+        # 首次发现取消请求时记录门槛，只接受此后的新 metrics 观测；
+        # 不能用取消前的缓存 idle 误释放槽位。
+        threshold = self._cancel_probe_after.setdefault(attempt_id, time.time())
+        observation = probe(
+            instance,
+            waiting=True,
+            on_demand=True,
+            after_epoch=threshold,
+        )
+        if observation is None:
+            self._record_cancel_drain_waiting(
+                attempt_id, reason="no_fresh_probe"
+            )
+            report.add(
+                "cancel_drain_waiting",
+                attempt_id=attempt_id,
+                reason="no_fresh_probe",
+            )
+            return True
+        epoch = getattr(observation, "epoch", None)
+        state = str(getattr(observation, "state", "") or "")
+        coverage = str(getattr(observation, "coverage", "") or "")
+        if epoch is None or float(epoch) < threshold:
+            self._record_cancel_drain_waiting(
+                attempt_id, state=state, coverage=coverage, reason="stale_probe"
+            )
+            report.add(
+                "cancel_drain_waiting",
+                attempt_id=attempt_id,
+                reason="stale_probe",
+            )
+            return True
+        if state != "idle" or coverage != "complete":
+            self._record_cancel_drain_waiting(
+                attempt_id, state=state or "unknown", coverage=coverage or "none"
+            )
+            report.add(
+                "cancel_drain_waiting",
+                attempt_id=attempt_id,
+                state=state or "unknown",
+                coverage=coverage or "none",
+            )
+            return True
+
+        self._repo.mark_attempt_terminal(
+            attempt_id=attempt_id, reason="cancel_drained_metrics"
+        )
+        released = self._release(attempt)
+        if not released:
+            report.add(
+                "cancel_drain_release_conflict",
+                attempt_id=attempt_id,
+                job_id=str(job.get("job_id") or ""),
+            )
+            return True
+        self._safe_state(
+            str(job["job_id"]),
+            "cancelled",
+            expected=(
+                "reserved",
+                "submitting",
+                "remote_queued",
+                "running",
+                "downloading",
+                "unknown",
+                "reconciling",
+            ),
+        )
+        self._cancel_probe_after.pop(attempt_id, None)
+        self._cancel_drain_reported.pop(attempt_id, None)
+        logger.info(
+            "[video_generation][dispatch] cancelled job drained by metrics job=%s attempt=%s instance=%s",
+            job.get("job_id"), attempt_id, instance.instance_id,
+        )
+        report.add(
+            "cancelled",
+            job_id=str(job.get("job_id") or ""),
+            reason="metrics_idle",
+        )
+        return True
 
     def _complete_attempt(
         self, attempt: Mapping[str, Any], instance: RuntimeInstance, job: Mapping[str, Any],
@@ -2739,6 +2876,11 @@ class DispatchService:
             if attempt is None:
                 self._safe_state(job_id, "cancelled", expected=("queued",))
                 return self._repo.get_job(job_id) or {}
+            logger.info(
+                "[video_generation][dispatch] cancel requested job=%s attempt=%s state=%s remote=%s",
+                job_id, attempt.get("attempt_id"), attempt.get("submission_state"),
+                attempt.get("remote_job_id") or "",
+            )
             state = str(attempt.get("submission_state") or "")
             if job["state"] == "downloading" and attempt.get("postprocess_state") in ("download_pending", "publish_pending"):
                 self._safe_state(job_id, "cancelled", expected=("downloading",))
@@ -2762,9 +2904,18 @@ class DispatchService:
                     if instance is not None:
                         transport = transport_factory(instance, job)
                         try:
+                            logger.info(
+                                "[video_generation][dispatch] sending remote cancel job=%s attempt=%s remote=%s",
+                                job_id, attempt.get("attempt_id"), attempt.get("remote_job_id"),
+                            )
                             confirmed = bool(
                                 transport.cancel(attempt=attempt, instance=instance, job=job)
                             )
+                            if not confirmed:
+                                logger.warning(
+                                    "[video_generation][dispatch] remote cancel unconfirmed job=%s attempt=%s remote=%s",
+                                    job_id, attempt.get("attempt_id"), attempt.get("remote_job_id"),
+                                )
                         except Exception:  # noqa: BLE001 - 取消未确认继续持槽
                             logger.warning(
                                 "cancel unconfirmed for job %s; keeping slot", job_id, exc_info=True
@@ -2864,6 +3015,34 @@ class DispatchService:
             ),
         )
         return failed
+
+    def force_release_all(self, *, reason: str, actor: str) -> Dict[str, Any]:
+        """管理员强制取消并释放全部视频任务；不等待远端排空，也不继续轮询。"""
+        detail = str(reason or "").strip()[:300]
+        if not detail:
+            raise ValueError("reason 不能为空")
+        with SEND_GATE, self._state_lock:
+            try:
+                counts = self._repo.force_release_all(
+                    actor=str(actor or "unknown"), reason=detail
+                )
+            except DB_ERRORS as exc:
+                raise DispatchUnavailable(f"调度账本不可用：{exc}") from exc
+        logger.warning(
+            "[video_generation][dispatch] force released all video jobs "
+            "jobs=%s attempts=%s slots=%s actor=%s reason=%s",
+            counts["jobs_cancelled"], counts["attempts_terminal"],
+            counts["slots_released"], str(actor or "unknown"), detail,
+        )
+        self._wake()
+        return {
+            "force_released": True,
+            "reason": "operator_force_released",
+            "note": detail,
+            "actor": str(actor or "unknown"),
+            "remote_cancel_sent": False,
+            **counts,
+        }
 
     def stop_all(self, *, error_code: str = "dispatch_disabled") -> Dict[str, Any]:
         with SEND_GATE, self._state_lock:
@@ -3029,6 +3208,7 @@ class DispatchService:
             "source_id": attempt.get("source_id"),
             "snapshot_json": attempt.get("snapshot_json") or {},
             "state": attempt.get("job_state"),
+            "cancel_requested": bool(attempt.get("cancel_requested")),
             "_dispatch_boot_id": self._boot_id,
         }
 

@@ -538,6 +538,11 @@ class QuarantineReleaseSafeRequest(BaseModel):
     confirmed: bool = False
 
 
+class ForceReleaseAllRequest(BaseModel):
+    reason: str = Field(default="管理员强制释放全部视频任务", max_length=500)
+    confirmed: bool = False
+
+
 @router.get("/api/video/resources/diagnostics")
 async def get_video_resource_diagnostics(
     _: CurrentUser = Depends(require_admin),
@@ -703,6 +708,39 @@ async def release_safe_quarantine(
             skipped_reasons=_reason_histogram(skipped) or "-",
         )
         return {"released": released, "skipped": skipped}
+
+
+@router.post("/api/video/resources/force-release-all")
+@_pool_admin("force_release_all", target="resources")
+async def force_release_all_video_resources(
+    req: ForceReleaseAllRequest,
+    user: CurrentUser = Depends(require_admin),
+):
+    """管理员强制取消全部作业并释放所有槽位；不等待远端排空。"""
+    if not req.confirmed:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "confirmation_required", "reason": "强制释放全部任务必须显式确认"},
+        )
+    runtime = _dispatch_runtime()
+    reason = req.reason.strip() or "管理员强制释放全部视频任务"
+    try:
+        result = await run_in_threadpool(
+            runtime.service.force_release_all, reason=reason, actor=str(user.login)
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "invalid_reason", "reason": str(exc)},
+        ) from exc
+    _log_pool_admin(
+        "force_release_all", user, "resources",
+        jobs=result.get("jobs_cancelled"),
+        attempts=result.get("attempts_terminal"),
+        slots=result.get("slots_released"),
+        reason=reason,
+    )
+    return result
 
 
 def build_resource_summary() -> dict:

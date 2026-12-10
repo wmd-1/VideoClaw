@@ -434,6 +434,37 @@ def test_cached_observation_cannot_forge_second_idle():
     assert len(ledger.recent("i1", now=clock.value)) == 1
     assert ledger.two_idle("i1", now=clock.value) is False
 
+def test_probe_after_epoch_never_returns_cached_idle():
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(
+            200,
+            text=(
+                'sglang:diffusion_num_running_reqs{role="monolithic",replica="0"} 0\n'
+                'sglang:diffusion_num_queue_reqs{role="monolithic",replica="0"} 0\n'
+            ),
+        )
+
+    service, clock = _service(handler, clock=_Clock(1000.0))
+    instance = _instance(
+        kind="sglang_diffusion",
+        metrics_url="http://video-01.internal:30010/metrics",
+        labels={"role": "monolithic", "replica": ""},
+    )
+    first = service.probe(instance, waiting=True)
+    clock.value += 1
+    cached = service.probe(instance, waiting=True)
+    fresh_required = service.probe(instance, waiting=True, after_epoch=1000)
+    service.close()
+
+    assert first is not None and first.state == "idle"
+    assert cached is first  # 限频窗口内允许复用缓存观测
+    assert fresh_required is None  # 但 after_epoch 不接受取消前的旧 idle
+    assert len(calls) == 1
+
+
 def test_tick_probes_pool_members_concurrently():
     import time
 
