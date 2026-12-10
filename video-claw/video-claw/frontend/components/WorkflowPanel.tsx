@@ -2717,9 +2717,9 @@ export default function WorkflowPanel() {
     return (
       // key 绑定会话身份（tasks 5.1）：切会话时整枝卸载重建，阶段组件内的
       // editDescs/selectedVersions/drafts/episodeDraft 等本地态不会跳到新会话的同号条目上。
-      <div id="stage-artifact-area" key={`session:${sessionId ?? 'none'}`} className="h-full">
+      <div id="stage-artifact-area" key={`session:${sessionId ?? 'none'}`} className="flex h-full min-w-0 flex-col">
       {state?.syncState === 'timed_out' && (
-        <div className="mx-4 mt-4 rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-2">
+        <div className="mx-4 mt-4 shrink-0 rounded-xl border border-amber-300 bg-amber-50 p-4 space-y-2">
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-sm text-amber-800 font-medium">
               本地状态同步已超时，实际执行状态尚未确认（后台任务可能仍在运行）。
@@ -2742,12 +2742,18 @@ export default function WorkflowPanel() {
           {timeoutStopError && <p className="text-xs text-red-600">{timeoutStopError}</p>}
         </div>
       )}
-      {state?.lastRun && state.status !== 'running' && <LastRunNotice preview={state.lastRun} />}
+      {state?.lastRun && state.status !== 'running' && (
+        <div className="shrink-0">
+          <LastRunNotice preview={state.lastRun} />
+        </div>
+      )}
       {state?.status === 'error' && state.missingInputs && state.missingInputs.length > 0 && (
-        <MissingInputsNotice items={state.missingInputs} onNavigateStage={handleStageClick} />
+        <div className="shrink-0">
+          <MissingInputsNotice items={state.missingInputs} onNavigateStage={handleStageClick} />
+        </div>
       )}
       {downstreamStage && (
-        <div className="mx-4 mt-4 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 flex flex-wrap items-center gap-3">
+        <div className="mx-4 mt-4 shrink-0 rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 flex flex-wrap items-center gap-3">
           <span className="text-xs text-blue-700">后续阶段已推进，请前往处理后续产物；上游确认不会隐式重跑。</span>
           <button
             onClick={() => handleStageClick(downstreamStage)}
@@ -2757,6 +2763,7 @@ export default function WorkflowPanel() {
           </button>
         </div>
       )}
+      <div className="min-h-0 flex-1">
       <Component
         state={state}
         sessionId={sessionId || ''}
@@ -2796,6 +2803,7 @@ export default function WorkflowPanel() {
           return acc;
         }, {})}
       />
+      </div>
       </div>
     );
   };
