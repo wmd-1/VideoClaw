@@ -176,7 +176,7 @@ def test_overlay_lines_through_real_import_pipeline(monkeypatch):
 def test_advisory_budget_does_not_compress_after_target():
     # 审核 A：目标存在但未选择策略时不得压缩（25 行 75 秒保持原样）。
     units = [{"duration": 3} for _ in range(25)]
-    StoryboardAgent._apply_duration_budget(units, 30, 1, None, advisory=True)
+    StoryboardAgent._apply_duration_budget(units, 30, 1, None)
     assert sum(unit["duration"] for unit in units) == 75
 
 

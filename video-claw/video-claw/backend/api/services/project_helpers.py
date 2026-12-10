@@ -9,6 +9,7 @@ from fastapi import Request
 
 from core.orchestrator import WorkflowStage
 
+
 STAGE_NAME_MAP = {
     "script_generation": "剧本生成",
     "character_design": "角色/场景设计",

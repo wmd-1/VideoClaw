@@ -86,30 +86,21 @@ def test_stale_policy_does_not_apply_and_falls_back_to_keep(monkeypatch):
     assert "pending_duration_policy" not in result["payload"]
 
 
-def test_apply_duration_budget_keep_compress_pad():
-    speech = "一二三四五六七八九十" * 3  # 30 字 → 语速下限 6 秒
-    keep_units = [
-        {"duration": 10, "is_dialogue": True, "text": speech},
+def test_apply_duration_budget_never_scales():
+    """分镜严格按剧本单元：任何调用都不缩放、不补足，只在超目标时提示。"""
+    speech = "一二三四五六七八九十" * 3
+    units = [
+        {"duration": 10, "is_dialogue": True, "text": speech, "spoken_text": speech},
         {"duration": 10, "is_dialogue": False, "text": "动作" * 20},
     ]
-    StoryboardAgent._apply_duration_budget(keep_units, 10, 1, None, advisory=False, policy="keep")
-    assert [unit["duration"] for unit in keep_units] == [10, 10]
+    notes = []
+    StoryboardAgent._apply_duration_budget(units, 10, 1, notes.append)
+    assert [unit["duration"] for unit in units] == [10, 10]
+    assert notes and "超出目标" in notes[0]
 
-    compress_units = [
-        {"duration": 10, "is_dialogue": True, "text": speech},
-        {"duration": 10, "is_dialogue": False, "text": "动作" * 20},
-    ]
-    StoryboardAgent._apply_duration_budget(compress_units, 10, 1, None, advisory=False, policy="compress")
-    assert compress_units[0]["duration"] == 6  # 不低于语速下限
-    assert compress_units[1]["duration"] == 5
-
-    pad_units = [
-        {"duration": 10, "is_dialogue": True, "text": speech},
-        {"duration": 10, "is_dialogue": False, "text": "动作" * 20},
-    ]
-    StoryboardAgent._apply_duration_budget(pad_units, 30, 1, None, advisory=False, policy="pad")
-    assert pad_units[0]["duration"] == 10
-    assert pad_units[1]["duration"] == 15
+    short_units = [{"duration": 5, "is_dialogue": False, "text": "动作"}]
+    StoryboardAgent._apply_duration_budget(short_units, 30, 1, None)
+    assert short_units[0]["duration"] == 5  # 不补足
 
 
 def test_artifact_has_pending_uses_body_fingerprint():
@@ -223,11 +214,3 @@ def test_policy_target_does_not_override_session_target(monkeypatch):
         "_session_artifacts": {"script_generation": script},
     }))
     assert captured.get("target_duration_seconds") == 90
-
-
-def test_compress_falls_back_to_keep_near_speech_floor():
-    """审核 C：台词接近语速下限时压缩不会更短，直接按保留内容处理。"""
-    speech = "一二三四五六七八九十" * 18  # 180 字 → 语速下限 36 秒
-    units = [{"duration": 36, "is_dialogue": True, "text": speech, "spoken_text": speech}]
-    StoryboardAgent._apply_duration_budget(units, 10, 1, None, advisory=False, policy="compress")
-    assert units[0]["duration"] == 36

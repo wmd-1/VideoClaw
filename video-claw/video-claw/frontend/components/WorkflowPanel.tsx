@@ -1624,6 +1624,7 @@ export default function WorkflowPanel() {
         web_search: params.web_search,
         expand_idea: params.expand_idea,
         episodes: params.episodes,
+        target_duration_seconds: params.target_duration_seconds,
       });
       // 链启动点取一次令牌并贯穿整个阶段循环（design D9）
       const token = enterSession(result.session_id);

@@ -112,15 +112,16 @@ def test_invalid_annotation_duration_falls_back_to_rule():
 def test_advisory_budget_keeps_units_intact():
     units = [{"duration": 10}, {"duration": 10}]
     notes: list[str] = []
-    StoryboardAgent._apply_duration_budget(units, 10, 1, notes.append, advisory=True)
+    StoryboardAgent._apply_duration_budget(units, 10, 1, notes.append)
     assert [unit["duration"] for unit in units] == [10, 10]
-    assert notes and "优先保留" in notes[0]
+    assert notes and "按剧本内容生成" in notes[0]
 
 
-def test_non_advisory_budget_still_compresses():
+def test_budget_never_compresses():
+    """分镜阶段不存在压缩/补足：任何调用都保持单元时长不变。"""
     units = [{"duration": 10}, {"duration": 10}]
     StoryboardAgent._apply_duration_budget(units, 10, 1, None)
-    assert sum(unit["duration"] for unit in units) < 20
+    assert sum(unit["duration"] for unit in units) == 20
 
 
 def test_review_prompts_are_reachable_in_both_languages():

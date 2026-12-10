@@ -1339,14 +1339,9 @@ class StoryboardAgent(AgentInterface):
         parts: List[str] = []
         target_seconds = script_context.get("target_duration_seconds")
         if target_seconds:
-            policy_label = {
-                "keep": "保留内容（不压缩）",
-                "compress": "按目标压缩（台词不低于语速下限）",
-                "pad": "补足到目标（只补非台词停留）",
-            }.get(str(script_context.get("duration_policy") or ""), "仅提示不压缩")
             parts.append(
-                f"本集目标时长约 {int(target_seconds)} 秒（策略：{policy_label}）；"
-                f"片段总时长按此目标控制，不得为压缩删减台词或动作。"
+                f"本集目标时长约 {int(target_seconds)} 秒（不缩放，严格按剧本内容生成）；"
+                f"片段总时长按剧本内容控制，不得为压缩删减台词或动作。"
             )
             max_segments = script_context.get("max_segments")
             if max_segments:
@@ -2090,10 +2085,8 @@ class StoryboardAgent(AgentInterface):
         target_seconds: Any,
         ep_n: int,
         progress_note: Optional[Callable[[str], None]] = None,
-        advisory: bool = False,
-        policy: Optional[str] = None,
     ) -> List[dict]:
-        """按用户策略处理单元时长；advisory/keep 只提示，compress 按比例，pad 只补非台词。"""
+        """分镜严格按剧本单元生成：不缩放、不补足，只在超出目标时提示。"""
         try:
             target = int(target_seconds or 0)
         except (TypeError, ValueError):
@@ -2101,45 +2094,9 @@ class StoryboardAgent(AgentInterface):
         if target <= 0 or not units:
             return units
         total = sum(int(unit.get("duration") or 0) for unit in units)
-        if policy == "pad":
-            # 补足策略在低于目标时也要生效：只增加非台词停留。
-            duration_target.normalize_to_target(units, target)
-            if progress_note:
-                progress_note(f"第 {ep_n} 集已按目标补足非台词停留（台词不变）")
-            return units
-        if policy == "compress":
-            # 台词接近语速下限时压缩只会因片段补时变长：直接按保留内容处理（审核 C）。
-            speech_floor = sum(duration_target.unit_speech_floor(unit) for unit in units)
-            minimum = max(speech_floor, 5 * max(1, -(-speech_floor // 15)))
-            if minimum >= total * 0.95:
-                if progress_note:
-                    progress_note(
-                        f"第 {ep_n} 集内容已接近语速下限（最低可达约 {minimum}s），按保留内容生成"
-                    )
-                return units
-        if total <= target * 1.2:
-            return units
-        if advisory or policy == "keep":
-            if progress_note:
-                progress_note(
-                    f"第 {ep_n} 集按内容需要约 {total}s，超出目标 {target}s，按叙事完整优先保留"
-                )
-            return units
-        if policy == "pad":
-            duration_target.normalize_to_target(units, target)
-            if progress_note:
-                progress_note(f"第 {ep_n} 集已按目标补足非台词停留（台词不变）")
-            return units
-        ratio = target / total if total else 1
-        for unit in units:
-            scaled = max(2, int(round(int(unit.get("duration") or 2) * ratio)))
-            if unit.get("is_dialogue") or unit.get("is_narration"):
-                scaled = max(scaled, duration_target.unit_speech_floor(unit))
-            unit["duration"] = scaled
-        scaled = sum(int(unit.get("duration") or 0) for unit in units)
-        if scaled > target * 1.2 and progress_note:
+        if total > target * 1.2 and progress_note:
             progress_note(
-                f"第 {ep_n} 集内容超出目标时长（{scaled}s > {target}s），已按语速下限压缩"
+                f"第 {ep_n} 集按内容需要约 {total}s，超出目标 {target}s，按剧本内容生成"
             )
         return units
 
@@ -2193,14 +2150,7 @@ class StoryboardAgent(AgentInterface):
             context.get("target_duration_seconds"),
             ep_n,
             progress_note,
-            advisory=bool(context.get("duration_budget_advisory")),
-            policy=context.get("duration_policy"),
         )
-        # 容差内归一：无策略且总时长在 0.8–1.2 倍之间时轻量归一到目标（不弹窗）。
-        if not context.get("duration_policy") and target_seconds:
-            total_now = sum(int(unit.get("duration") or 0) for unit in units)
-            if 0.8 * target_seconds <= total_now <= 1.2 * target_seconds:
-                duration_target.normalize_to_target(units, target_seconds)
         # 预算缩放后重新渲染规划输入（F12）：不再调用标注函数，避免时长被算回原值。
         annotated_script = self._render_annotated_script(annotated_script, units)
 
@@ -2783,20 +2733,8 @@ class StoryboardAgent(AgentInterface):
         if not episodes:
             raise Exception("剧本数据中不包含有效集数列表(episodes)")
 
-        # 时长策略：用户选择绑定剧本正文指纹。分镜阶段不弹窗（剧本已锁定，改了也没用）：
-        # 有效策略按策略生成；没有有效策略时按「保留内容」生成，只在进度里提示超出目标。
-        from core import script_revision
-        body_fingerprint = script_revision.structure_fingerprint(script_data, scope="body")
-        raw_policy = session_meta.get("duration_policy") if isinstance(session_meta, dict) else None
-        valid_policy: Optional[dict] = None
-        if isinstance(raw_policy, dict):
-            candidate = str(raw_policy.get("policy") or "")
-            if candidate in ("keep", "compress", "pad") and raw_policy.get("base_version") == body_fingerprint:
-                valid_policy = raw_policy
-        if valid_policy:
-            logger.info("[Storyboard] duration policy applied: %s", valid_policy.get("policy"))
-        elif isinstance(raw_policy, dict):
-            logger.info("[Storyboard] duration policy expired; falling back to keep")
+        # 分镜严格按剧本单元生成：不读取任何时长策略，不缩放、不补足；
+        # 超出目标只在进度里提示（剧本阶段已提供改写入口）。
 
         # 检查是否有已存在的分镜数据，识别需要生成的集数
         existing_storyboard = artifacts.get("storyboard", {})
@@ -2805,14 +2743,11 @@ class StoryboardAgent(AgentInterface):
         # 建立已生成的 segments 索引
         ready_eps = {e["episode_number"] for e in existing_story_eps if e.get("segments")}
         
-        # 确定需要处理的集数：该集还没有 segments，或该集被显式要求重跑；
-        # 时长策略变更时重跑全部分镜（否则已有 segments 的集会被跳过，策略不生效）。
+        # 确定需要处理的集数：该集还没有 segments，或该集被显式要求重跑。
         rerun_eps = self._rerun_episode_numbers(intervention)
-        force_policy_rerun = bool(intervention and "duration_policy" in intervention)
         episodes_to_proc = [
             ep for ep in episodes
-            if force_policy_rerun
-            or ep.get("episode_number") not in ready_eps
+            if ep.get("episode_number") not in ready_eps
             or self._as_episode_number(ep.get("episode_number")) in rerun_eps
         ]
         if rerun_eps:
@@ -2865,9 +2800,7 @@ class StoryboardAgent(AgentInterface):
                 if entry.get("seconds") is not None:
                     effective_target = int(entry["seconds"])
                     break
-            # 目标以会话/剧本为准；策略里记录的目标只在两者都没有时兜底（审核 B）。
-            if effective_target is None:
-                effective_target = duration_target.clamp_target_seconds((valid_policy or {}).get("target"))
+            # 目标以会话/剧本为准；剧本阶段改写后目标已写入剧本 meta。
             script_context = {
                 "annotations": script_data.get("line_annotations"),
                 "scene_spans": script_data.get("scene_spans"),
@@ -2875,9 +2808,6 @@ class StoryboardAgent(AgentInterface):
                 "line_end": ep.get("line_end"),
                 "baseline_line_count": len(baseline_text.split("\n")) if baseline_text else None,
                 "target_duration_seconds": effective_target,
-                # 无有效策略时只提示不压缩；压缩/补足由用户选择后启用。
-                "duration_budget_advisory": valid_policy is None,
-                "duration_policy": str(valid_policy.get("policy")) if valid_policy else None,
                 # 质检建议只软引导分段规划；stale/截断时上游已返回空值
                 "suggested_total_seconds": suggested_total_seconds,
                 "episode_count": len(episodes),

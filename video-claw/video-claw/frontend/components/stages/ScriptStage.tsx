@@ -8,6 +8,7 @@ import StageProgress from './StageProgress';
 
 import { apiFetch } from "@/lib/identityGuard";
 import { diffText } from "@/lib/textDiff";
+import { resolveDurationPolicyNotice } from '@/lib/durationPolicyNotice.mjs';
 import {
   acceptCastReparseStale,
   ApiRequestError,
@@ -275,6 +276,42 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
   const [targetOverride, setTargetOverride] = useState<number | null>(null);
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [policyNotice, setPolicyNotice] = useState('');
+  const [policyRunning, setPolicyRunning] = useState(false);
+  const [pendingPolicyConfirm, setPendingPolicyConfirm] = useState<'compress' | 'pad' | null>(null);
+  const policyStartedRef = React.useRef(false);
+  React.useEffect(() => {
+    if (!policyRunning) return;
+    if (isRunning) {
+      policyStartedRef.current = true;
+      return;
+    }
+    if (!policyStartedRef.current) {
+      const timer = window.setTimeout(() => {
+        if (!policyStartedRef.current) {
+          setPolicyRunning(false);
+          setPolicyNotice('未能启动修改，请重试');
+        }
+      }, 2500);
+      return () => window.clearTimeout(timer);
+    }
+    policyStartedRef.current = false;
+    setPolicyRunning(false);
+    setPolicyNotice(
+      resolveDurationPolicyNotice({
+        status: state.status,
+        error: state.error,
+        reconfirm: state.reconfirm,
+      }).text,
+    );
+  }, [policyRunning, isRunning, state.status, state.error, state.reconfirm]);
+
+  const beginPolicyAdjust = (policy: 'compress' | 'pad') => {
+    setPendingPolicyConfirm(null);
+    policyStartedRef.current = false;
+    setPolicyRunning(true);
+    setPolicyNotice(policy === 'compress' ? '正在按目标压缩剧本…' : '正在补足剧本到目标…');
+    onIntervene({ action: 'adjust_duration', policy });
+  };
 
   const [editingEpisodeIndex, setEditingEpisodeIndex] = useState<number | null>(null);
   const [savingEpisodeIndex, setSavingEpisodeIndex] = useState<number | null>(null);
@@ -699,6 +736,37 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
 
   return (
     <div className="flex h-full min-w-0 flex-col">
+      {pendingPolicyConfirm && (
+        <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/40 px-4">
+          <div role="dialog" aria-modal="true" aria-label="确认修改剧本" className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl">
+            <h3 className="text-base font-bold text-gray-800">
+              确认{pendingPolicyConfirm === 'compress' ? '压缩' : '补足'}剧本
+            </h3>
+            <p className="mt-2 text-sm text-gray-600">
+              确认后平台将直接{pendingPolicyConfirm === 'compress' ? '压缩' : '补足'}剧本（每集目标约{' '}
+              {targetOverride ?? durationCheck?.target_seconds ?? '-'} 秒），请确认是否继续。
+            </p>
+            <div className="mt-5 flex flex-col gap-2">
+              <button
+                onClick={() => beginPolicyAdjust(pendingPolicyConfirm)}
+                className="rounded-xl bg-blue-600 px-4 py-2 text-sm font-bold text-white hover:bg-blue-700"
+              >
+                是，请帮我直接修改
+              </button>
+              <button
+                onClick={() => {
+                  setPendingPolicyConfirm(null);
+                  setPolicyNotice('请自行修改剧本后保存');
+                }}
+                className="rounded-xl border border-gray-200 px-4 py-2 text-sm font-bold text-gray-700 hover:bg-gray-50"
+              >
+                否，我自行修改
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {state.status === 'running' && (
         <div className="sticky top-0 z-20 flex-shrink-0 border-b border-blue-100 bg-white/95 px-4 py-3 shadow-sm backdrop-blur sm:px-6">
           <StageProgress
@@ -716,7 +784,7 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
           <div className={`mb-4 rounded-xl border px-4 py-3 text-xs ${durationTone.panel}`}>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
               <span className="font-bold">
-                目标 {targetOverride ?? durationCheck.target_seconds ?? '-'}s
+                每集目标 {targetOverride ?? durationCheck.target_seconds ?? '-'}s
                 {durationCheck.target_source === 'user'
                   ? '（用户填写）'
                   : durationCheck.target_source === 'idea'
@@ -727,10 +795,10 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
                         ? '（默认）'
                         : ''}
               </span>
-              <span>估算 {durationCheck.estimate_seconds ?? '-'}s</span>
-              <span>最低可达 {durationCheck.minimum_seconds ?? '-'}s</span>
+              <span>每集估算 {durationCheck.estimate_seconds ?? '-'}s</span>
+              <span>每集最低可达 {durationCheck.minimum_seconds ?? '-'}s</span>
               <span className="font-bold">
-                {durationCheck.status === 'over' ? '超出目标' : durationCheck.status === 'under' ? '低于目标' : '接近目标'}
+                {durationCheck.status === 'over' ? '超出每集目标' : durationCheck.status === 'under' ? '低于每集目标' : '接近每集目标'}
               </span>
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -761,16 +829,30 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
                     setTargetDraft('');
                     setTargetOverride(value);
                     onArtifactMutated?.();
+                    const estimate = Number(durationCheck.estimate_seconds ?? 0);
+                    if (estimate > value * 1.2) {
+                      policyStartedRef.current = false;
+                      setPolicyRunning(true);
+                      setPolicyNotice('目标已更新：正在按新目标压缩剧本…');
+                      onIntervene({ action: 'adjust_duration', policy: 'compress' });
+                    } else if (estimate > 0 && estimate < value * 0.8) {
+                      policyStartedRef.current = false;
+                      setPolicyRunning(true);
+                      setPolicyNotice('目标已更新：正在补足剧本到新目标…');
+                      onIntervene({ action: 'adjust_duration', policy: 'pad' });
+                    } else {
+                      setPolicyNotice('目标已更新，当前剧本时长在新目标的容差内');
+                    }
                   } catch (error) {
                     setActionError({ message: error instanceof Error ? error.message : '保存目标失败' });
                   } finally {
                     setSavingTarget(false);
                   }
                 }}
-                disabled={savingTarget}
+                disabled={savingTarget || scriptLocked || isRunning}
                 className={`rounded ${durationTone.fill} px-2 py-1 font-bold disabled:opacity-50`}
               >
-                调整目标
+                调整每集目标
               </button>
               {importSummary && (importSummary.removed_lines || 0) > 0 && (
                 <button
@@ -784,25 +866,29 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
                 <button
                   key={policy}
                   onClick={async () => {
-                    setSavingPolicy(true);
-                    try {
-                      const resp = await apiFetch(`/api/project/${sessionId}/preferences`, {
-                        method: 'PATCH',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ duration_policy: policy }),
-                      });
-                      if (!resp.ok) throw new Error('保存时长策略失败');
-                      setPolicyNotice('策略已保存；已有分镜需在分镜页重新生成后生效');
-                      onArtifactMutated?.();
-                    } catch (error) {
-                      setActionError({
-                        message: error instanceof Error ? error.message : '保存时长策略失败',
-                      });
-                    } finally {
-                      setSavingPolicy(false);
+                    if (policy === 'keep') {
+                      setSavingPolicy(true);
+                      try {
+                        const resp = await apiFetch(`/api/project/${sessionId}/preferences`, {
+                          method: 'PATCH',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ duration_policy: policy }),
+                        });
+                        if (!resp.ok) throw new Error('保存时长策略失败');
+                        setPolicyNotice('已保留当前内容');
+                        onArtifactMutated?.();
+                      } catch (error) {
+                        setActionError({
+                          message: error instanceof Error ? error.message : '保存时长策略失败',
+                        });
+                      } finally {
+                        setSavingPolicy(false);
+                      }
+                      return;
                     }
+                    setPendingPolicyConfirm(policy);
                   }}
-                  disabled={savingPolicy}
+                  disabled={savingPolicy || scriptLocked || isRunning}
                   className={`rounded border ${durationTone.border} px-2 py-1 disabled:opacity-50`}
                 >
                   {policy === 'keep' ? '保留内容' : policy === 'compress' ? '按目标压缩' : '补足到目标'}

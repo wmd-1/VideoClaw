@@ -1057,7 +1057,6 @@ async def update_preferences(
     if not isinstance(body, dict):
         raise HTTPException(400, detail="偏好必须是对象")
     updates: dict = {}
-    policy_changed = False
     if "target_duration_seconds" in body:
         try:
             target = int(body["target_duration_seconds"])
@@ -1092,24 +1091,15 @@ async def update_preferences(
             updates.get("target_duration_seconds") or script_meta.get("target_duration_seconds"),
         )
         policy.setdefault("decided_at", time.time())
-        existing_policy = (
-            current_state.meta.get("duration_policy")
-            if current_state is not None and isinstance(current_state.meta, dict) else None
-        )
-        # 重复提交同一策略时不标记「待重新确认」
-        policy_changed = not (
-            isinstance(existing_policy, dict)
-            and str(existing_policy.get("policy")) == str(policy["policy"])
-        )
+        # 分镜阶段不读取该字段：仅保留兼容，避免旧客户端写入报错。
         updates["duration_policy"] = policy
     if not updates:
         raise HTTPException(400, detail="没有可更新的偏好字段")
     result = await _engine_call(
         workflow_engine.update_session_meta, session_id, updates, tuple(updates.keys()),
     )
-    if ("duration_policy" in updates and policy_changed) or "target_duration_seconds" in updates:
-        # 策略实际变化或目标变化后，已有分镜需要重新生成（审核 A）。
-        await _engine_call(workflow_engine.mark_storyboard_reconfirm, session_id)
+    # 分镜不消费策略/目标，正文改写只经 `adjust_duration`（受剧本锁定约束）；
+    # 偏好接口不再把已有分镜标记为「待重新确认」。
     return result
 
 

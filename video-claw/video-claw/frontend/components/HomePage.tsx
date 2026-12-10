@@ -126,6 +126,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
   const [showEpisodesPanel, setShowEpisodesPanel] = useState(false);
   const [targetDuration, setTargetDuration] = useState(20);
   const [targetDurationTouched, setTargetDurationTouched] = useState(false);
+  const [targetDraft, setTargetDraft] = useState('20');
   const [showDurationPanel, setShowDurationPanel] = useState(false);
 
   // 上传相关状态
@@ -284,6 +285,10 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
 
   const handleStart = (auto?: boolean) => {
     if (!canStart) return;
+    const parsedTarget = parseInt(targetDraft, 10);
+    const effectiveTarget = Number.isFinite(parsedTarget) && parsedTarget >= 5 && parsedTarget <= 120
+      ? parsedTarget
+      : targetDuration;
     onStartProject({
       idea,
       file_path: uploadedFile?.path, // 如果上传了文件，传给后端
@@ -306,7 +311,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
       video_model: activeVideoModel,
       enable_concurrency: enableConcurrency,
       episodes: creationMode === 'upload' ? undefined : episodes,
-      target_duration_seconds: targetDurationTouched ? targetDuration : undefined,
+      target_duration_seconds: targetDurationTouched ? effectiveTarget : undefined,
     }, auto);
   };
 
@@ -560,15 +565,28 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                         </div>
                         <div className="flex items-center gap-2">
                           <input
-                            type="number"
-                            min={5}
-                            max={120}
-                            value={targetDuration}
+                            type="text"
+                            inputMode="numeric"
+                            pattern="[0-9]*"
+                            value={targetDraft}
                             onChange={(e) => {
-                              const raw = parseInt(e.target.value || '30', 10);
-                              const next = Number.isFinite(raw) ? Math.min(120, Math.max(5, raw)) : 30;
-                              setTargetDuration(next);
+                              const next = e.target.value.replace(/[^\d]/g, '');
+                              setTargetDraft(next);
                               setTargetDurationTouched(true);
+                              if (next === '') return; // 允许清空后继续输入，不立即回填
+                              const parsed = parseInt(next, 10);
+                              if (Number.isFinite(parsed)) {
+                                setTargetDuration(Math.min(120, Math.max(5, parsed)));
+                              }
+                            }}
+                            onBlur={() => {
+                              const parsed = parseInt(targetDraft, 10);
+                              if (!Number.isFinite(parsed) || parsed < 5 || parsed > 120) {
+                                setTargetDraft(String(targetDuration));
+                                return;
+                              }
+                              setTargetDuration(parsed);
+                              setTargetDraft(String(parsed));
                             }}
                             className="w-full bg-white border border-gray-200 rounded-lg px-2.5 py-1.5 text-sm text-gray-700 outline-none"
                           />

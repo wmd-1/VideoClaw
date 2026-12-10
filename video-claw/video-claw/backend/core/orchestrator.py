@@ -1625,23 +1625,6 @@ class WorkflowEngine:
         state, _ = self._mutate(session_id, apply)
         return {"status": "ok", "meta": copy.deepcopy(state.meta)}
 
-    def mark_storyboard_reconfirm(self, session_id: str) -> None:
-        """剧本页更新时长策略后，已有分镜标记为待重新确认（审核 A）。"""
-        def apply(state: WorkflowState) -> Any:
-            stage_key = WorkflowStage.STORYBOARD.value
-            art = state.artifacts.get(stage_key)
-            if not isinstance(art, dict):
-                return _NO_COMMIT
-            episodes = art.get("episodes") or []
-            if not any(isinstance(ep, dict) and ep.get("segments") for ep in episodes):
-                return _NO_COMMIT
-            if state.status.get(stage_key) in ("completed", "session_completed", STATUS_RECONFIRM):
-                state.status[stage_key] = STATUS_RECONFIRM
-                return None
-            return _NO_COMMIT
-
-        self._mutate(session_id, apply)
-
     def _align_reference_skip(self, state: WorkflowState, mode: str) -> None:
         """按当前模式双向对齐参考图阶段的 `skip` 标记（reference-mode-skip-scene-images D3/D7）。
 

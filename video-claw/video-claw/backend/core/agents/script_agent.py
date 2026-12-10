@@ -556,6 +556,97 @@ class ScriptWriterAgent(AgentInterface):
         _log(100, "修订预览已生成")
         return {"payload": payload, "requires_intervention": True, "stage_completed": False}
 
+    async def _run_adjust_duration(self, input_data: Dict[str, Any], intervention: Dict[str, Any]) -> Dict:
+        """时间策略按钮：按目标直接改写剧本正文并落盘（不生成预览、不再等分镜阶段压缩）。"""
+        import copy
+
+        policy = str(intervention.get("policy") or "compress")
+        if policy not in ("compress", "pad"):
+            raise ValueError("duration_policy 必须是 compress/pad")
+        sid = input_data.get("session_id", "")
+        target_entry = duration_target.target_for_episode(input_data, 1)
+        if target_entry.get("seconds") is None:
+            script_meta = input_data.get("meta") if isinstance(input_data.get("meta"), dict) else {}
+            target_entry = duration_target.target_for_episode(script_meta, 1)
+        target = duration_target.clamp_target_seconds(target_entry.get("seconds"))
+        if target is None:
+            raise ValueError("没有目标时长，无法按时长调整剧本")
+        min_lines, max_lines = self._episode_line_bounds(target)
+        is_zh = self._session_language(input_data) == "zh"
+        if policy == "compress":
+            instruction = (
+                f"请把每集剧本压缩到约 {target} 秒（每集约 {min_lines}-{max_lines} 行正文）："
+                "保留主线情节、关键台词与人物关系；删减重复、次要动作与修饰性描述；不得新增情节；台词保持自然语速。"
+                if is_zh else
+                f"Compress each episode to about {target} seconds ({min_lines}-{max_lines} body lines per episode): "
+                "keep the main plot, key dialogue and relationships; cut repetition, minor actions and decorative description; "
+                "do not add plot; keep dialogue at natural speed."
+            )
+        else:
+            instruction = (
+                f"请把每集剧本扩写到约 {target} 秒（每集约 {min_lines}-{max_lines} 行正文）："
+                "增加必要的动作、环境或反应细节；不得重复台词、不得改变主线与人物关系。"
+                if is_zh else
+                f"Expand each episode to about {target} seconds ({min_lines}-{max_lines} body lines per episode): "
+                "add necessary action, environment or reaction details; do not repeat dialogue or change the main plot."
+            )
+
+        # 复用现有修订链：先生成修订结果，再直接应用（用户点击即生效，不弹预览）。
+        revise_input = copy.deepcopy(input_data)
+        revise_input["instruction"] = instruction
+        revise_input["scope"] = "all"
+        preview_result = await self._run_revise_script(
+            revise_input,
+            {"action": "revise_script", "instruction": instruction, "scope": "all"},
+        )
+        preview = (preview_result.get("payload") or {}).get("pending_revision")
+        if not isinstance(preview, dict):
+            raise ValueError("时长调整没有生成修订结果")
+
+        apply_input = copy.deepcopy(input_data)
+        apply_input["pending_revision"] = preview
+        applied = await self._run_apply_revision(
+            apply_input,
+            {
+                "action": "apply_revision",
+                "confirm_removals": True,
+                "confirm_overwrites": True,
+            },
+        )
+        # 手改冲突需要重新确认时不得当成功落盘：原样上抛预览，不刷新、不保存（审核 P0-1）。
+        if (
+            applied.get("revision_needs_confirmation")
+            or applied.get("requires_intervention")
+            or not applied.get("stage_completed")
+        ):
+            confirmation_payload = applied.get("payload")
+            if not isinstance(confirmation_payload, dict):
+                raise ValueError("修订应用需要确认但未返回预览")
+            logger.info("[ScriptWriter] duration adjust needs confirmation")
+            return {
+                "payload": confirmation_payload,
+                "requires_intervention": True,
+                "stage_completed": False,
+                "revision_needs_confirmation": True,
+            }
+        payload = applied.get("payload")
+        if not isinstance(payload, dict):
+            raise ValueError("时长调整没有返回剧本产物")
+
+        # 目标以会话/用户本次选择为准：写回剧本 meta，否则 refresh 会用旧目标（审核 P0-2）。
+        payload_meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+        payload_meta["target_duration_seconds"] = target
+        payload_meta["target_duration_source"] = (
+            target_entry.get("source") or payload_meta.get("target_duration_source") or "user"
+        )
+        payload["meta"] = payload_meta
+        # 落盘后立即重算时长提示（修订不会走生成链路的估算刷新）。
+        script_estimate.refresh_artifact(payload)
+        # apply 已保存过旧 meta；refresh 后的 meta 需再落一次，否则调试副本与提示条不一致。
+        self._save_result(payload, sid, True)
+        logger.info("[ScriptWriter] duration adjusted policy=%s target=%s", policy, target)
+        return {"payload": payload, "stage_completed": True, "duration_adjusted": policy}
+
     async def _run_apply_revision(self, input_data: Dict[str, Any], intervention: Dict[str, Any]) -> Dict:
         """应用预览：纯落盘，不再调用 LLM。"""
         floor = [0.0]
@@ -1402,6 +1493,8 @@ class ScriptWriterAgent(AgentInterface):
             return await self._run_import_script(input_data)
         if intervention and intervention.get("action") == "revise_script":
             return await self._run_revise_script(input_data, intervention)
+        if intervention and intervention.get("action") == "adjust_duration":
+            return await self._run_adjust_duration(input_data, intervention)
         if intervention and intervention.get("action") == "apply_revision":
             return await self._run_apply_revision(input_data, intervention)
         if intervention and intervention.get("action") == "review_script":

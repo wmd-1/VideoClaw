@@ -621,6 +621,7 @@ export async function startProject(params: {
   web_search?: boolean;
   expand_idea?: boolean;
   episodes?: number;
+  target_duration_seconds?: number;
 }): Promise<{ session_id: string; status: string; params: unknown }> {
   const resp = await apiFetch('/api/project/start', {
     method: 'POST',
