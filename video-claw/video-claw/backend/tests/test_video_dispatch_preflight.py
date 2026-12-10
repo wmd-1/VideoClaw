@@ -11,6 +11,7 @@ from api.dependencies import workflow_engine
 from api.routers.workflow import (
     _preflight_auto_video_pool,
     _preflight_stage_models,
+    _preflight_video_user_gate,
     _require_model_fields,
 )
 from config import Config, settings
@@ -488,3 +489,29 @@ def test_project_start_other_validation_errors_keep_default_422(client):
     )
     assert response.status_code == 422
 
+
+def test_preflight_video_user_gate_blocks_session_then_user_limit(monkeypatch):
+    from types import SimpleNamespace
+
+    service = SimpleNamespace()
+    runtime = SimpleNamespace(service=service)
+    monkeypatch.setattr(
+        "core.video_dispatch_runtime.get_dispatch_runtime", lambda: runtime
+    )
+    user = SimpleNamespace(owner_key="owner")
+
+    service.video_user_admission = lambda owner, session_id: (2, 2, False, True)
+    with pytest.raises(HTTPException) as exc:
+        _preflight_video_user_gate("video_generation", user, "session-b")
+    assert exc.value.status_code == 429
+    assert exc.value.detail["error_code"] == "video_user_session_busy"
+
+    service.video_user_admission = lambda owner, session_id: (2, 2, False, False)
+    with pytest.raises(HTTPException) as exc:
+        _preflight_video_user_gate("video_generation", user, "session-c")
+    assert exc.value.status_code == 429
+    assert exc.value.detail["error_code"] == "video_users_full"
+
+    service.video_user_admission = lambda owner, session_id: (2, 2, True, False)
+    assert _preflight_video_user_gate("video_generation", user, "session-a") is None
+    assert _preflight_video_user_gate("storyboard", user, "session-a") is None

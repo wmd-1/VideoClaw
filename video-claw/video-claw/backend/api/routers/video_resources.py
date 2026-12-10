@@ -363,6 +363,7 @@ def _profile_payload(snapshot) -> dict:
         any(profile["id"] == pool_id and profile["state"] == "ready" for profile in profiles)
         for pool_id in defaults.values()
     )
+    dispatch_config = snapshot.data.get("video_dispatch") or {}
     return {
         "dispatch_enabled": bool(getattr(Config, "VIDEO_DISPATCH_ENABLED", True))
         and not stopped,
@@ -373,8 +374,40 @@ def _profile_payload(snapshot) -> dict:
         "config_revision": snapshot.revision,
         "has_default_recommendation": bool(defaults),
         "recommendation_reason": "none" if default_ok else ("no_default" if not defaults else "default_not_ready"),
+        "max_active_video_users": int(dispatch_config.get("max_active_video_users") or 0),
+        "max_active_sessions_per_user": int(
+            dispatch_config.get("max_active_sessions_per_user") or 0
+        ),
         "profiles": profiles,
     }
+
+
+def _apply_video_user_gate(payload: dict, user: CurrentUser, session_id: str = "") -> dict:
+    """补充当前用户的视频准入状态；不暴露其他用户身份。"""
+    limit = int(payload.get("max_active_video_users") or 0)
+    session_limit = int(payload.get("max_active_sessions_per_user") or 0)
+    repo = VideoDispatchRepo()
+    owners = repo.active_video_owner_keys()
+    current_owner = str(user.owner_key)
+    sessions = repo.active_video_sessions(current_owner)
+    requested = ("workflow", str(session_id or "")) if session_id else None
+    current_session_active = bool(requested and requested in sessions)
+    payload.update({
+        "active_video_users": len(owners),
+        "current_user_active": current_owner in owners,
+        "video_gate_blocked": bool(
+            limit > 0 and len(owners) >= limit and current_owner not in owners
+        ),
+        "current_user_active_sessions": len(sessions),
+        "current_session_active": current_session_active,
+        "per_user_session_blocked": bool(
+            session_limit > 0
+            and sessions
+            and requested
+            and not current_session_active
+        ),
+    })
+    return payload
 
 
 def _load_active_snapshot():
@@ -471,9 +504,12 @@ def _node_summary(snapshot, payload: dict, repo: VideoDispatchRepo) -> tuple[dic
 
 
 @router.get("/api/video/profiles")
-async def get_video_profiles(_: CurrentUser = Depends(get_current_user)):
+async def get_video_profiles(
+    session_id: str = Query(default="", description="当前会话，用于判断该用户是否已在其他 session 生成视频"),
+    user: CurrentUser = Depends(get_current_user),
+):
     _snapshot_obj, payload = _profiles_with_snapshot()
-    return payload
+    return _apply_video_user_gate(payload, user, session_id.strip())
 
 
 @router.get("/api/video/profiles/raw")

@@ -33,6 +33,8 @@ DEFAULT_MODE = "auto"
 DEFAULT_QUEUE_TIMEOUT_SECONDS = 3600
 DEFAULT_MAX_QUEUED_JOBS = 1000
 DEFAULT_MAX_RUNNING_JOBS = 8
+DEFAULT_MAX_ACTIVE_VIDEO_USERS = 0
+DEFAULT_MAX_ACTIVE_SESSIONS_PER_USER = 0
 DEFAULT_MAX_CONCURRENCY_PER_EXECUTION = 8
 
 _DISPATCH_KEYS = {
@@ -41,6 +43,8 @@ _DISPATCH_KEYS = {
     "queue_timeout_seconds",
     "max_queued_jobs",
     "max_running_jobs",
+    "max_active_video_users",
+    "max_active_sessions_per_user",
 }
 _PROFILE_KEYS = {
     "id",
@@ -132,6 +136,8 @@ def default_pool_config() -> Dict[str, Any]:
             "queue_timeout_seconds": DEFAULT_QUEUE_TIMEOUT_SECONDS,
             "max_queued_jobs": DEFAULT_MAX_QUEUED_JOBS,
             "max_running_jobs": DEFAULT_MAX_RUNNING_JOBS,
+            "max_active_video_users": DEFAULT_MAX_ACTIVE_VIDEO_USERS,
+            "max_active_sessions_per_user": DEFAULT_MAX_ACTIVE_SESSIONS_PER_USER,
         },
         "video_profiles": [],
         "video_instances": [],
@@ -256,6 +262,21 @@ def normalize_pool_config(raw: Any) -> Dict[str, Any]:
                 "video_dispatch.max_running_jobs",
                 minimum=1,
                 maximum=8,
+            ),
+            "max_active_video_users": _parse_int(
+                dispatch_raw.get(
+                    "max_active_video_users", DEFAULT_MAX_ACTIVE_VIDEO_USERS
+                ),
+                "video_dispatch.max_active_video_users",
+                minimum=0,
+            ),
+            "max_active_sessions_per_user": _parse_int(
+                dispatch_raw.get(
+                    "max_active_sessions_per_user",
+                    DEFAULT_MAX_ACTIVE_SESSIONS_PER_USER,
+                ),
+                "video_dispatch.max_active_sessions_per_user",
+                minimum=0,
             ),
         },
         "video_profiles": profiles,

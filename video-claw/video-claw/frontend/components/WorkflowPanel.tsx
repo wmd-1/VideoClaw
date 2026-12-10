@@ -35,10 +35,12 @@ import { isStageSettled, isStageStillRunning } from '@/lib/chainGuard';
 import { getStoryboardCoverage } from '@/lib/storyboardCoverage';
 import { assessPromptRewrite } from '@/lib/promptRewriteQuality';
 import ModelFallbackDialog from './ModelFallbackDialog';
+import VideoUserLimitDialog, { type VideoGateReason } from './VideoUserLimitDialog';
 import HomePage, { type ProjectParams } from './HomePage';
 import { fetchVideoProfiles } from '@/lib/videoPools';
 import { deriveDispatchNotice } from '@/lib/dispatchNotice.mjs';
 import { deriveDownstreamStage, selectResumeStage } from '@/lib/stageProjection.mjs';
+import { evaluateVideoGate } from '@/lib/videoGate.mjs';
 import { buildWorkflowUrl } from '@/lib/workflowUrl.mjs';
 import { useIdentity } from '@/lib/identityGuard';
 import {
@@ -295,6 +297,14 @@ function mapProgressMessage(status: StageStatus, previous?: string): string {
   return STAGE_STATUS_MESSAGE[status] ?? previous ?? '';
 }
 
+function videoGateReasonFromError(error: unknown): VideoGateReason | null {
+  if (error instanceof ModelUnavailableError) {
+    if (error.detail.error_code === 'video_users_full') return 'users_full';
+    if (error.detail.error_code === 'video_user_session_busy') return 'session_busy';
+  }
+  return null;
+}
+
 /** 只存在于读时视图的派生字段：写回本地前剥离，避免下一次 PATCH 把它们带回落库 */
 const DERIVED_ITEM_FIELDS = ['needs_regeneration', 'regeneration_reasons'];
 const DERIVED_ITEM_CONTAINERS = ['characters', 'settings', 'scenes', 'clips', 'items', 'images'];
@@ -350,6 +360,11 @@ export default function WorkflowPanel() {
   const [scriptConfirmStage, setScriptConfirmStage] = useState<string | null>(null);
   const [dispatchNotice, setDispatchNotice] = useState('');
   const [operationNotice, setOperationNotice] = useState('');
+  const [videoGate, setVideoGate] = useState<{
+    reason: VideoGateReason;
+    limit: number;
+    activeUsers: number;
+  } | null>(null);
   // cast 后台重解析完成信号：角色/场景 artifact 不随 scriptControl 刷新，需要额外拉一次快照。
   const [castReparseSettled, setCastReparseSettled] = useState(0);
   const [modelConfigError, setModelConfigError] = useState('');
@@ -472,6 +487,32 @@ export default function WorkflowPanel() {
 
   // 当前归属快照：仅供**链启动时**取令牌使用，绝不得出现在写入点（design D9）
   const currentToken = useCallback((): SessionToken => ownerRef.current, []);
+
+  // 视频阶段入口/执行前的准入检查：全局用户数 + 当前用户单 session。
+  // 后端执行入口与入队仍会复核，这里只负责提前弹窗和阻止状态推进。
+  const checkVideoGate = useCallback(async (sid?: string | null): Promise<boolean> => {
+    try {
+      const payload = await fetchVideoProfiles(sid || undefined);
+      const gate = evaluateVideoGate(payload);
+      if (gate.blocked && gate.reason) {
+        setVideoGate({
+          reason: gate.reason,
+          limit: gate.limit,
+          activeUsers: gate.activeUsers,
+        });
+        return false;
+      }
+      return true;
+    } catch {
+      // 后端不可达时交给真实执行请求处理，不在入口处误拦。
+      return true;
+    }
+  }, []);
+
+  const videoFallbackStage = useCallback((): string => {
+    const index = stageOrder.indexOf('video_generation');
+    return index > 0 ? stageOrder[index - 1] : stageOrder[0];
+  }, [stageOrder]);
 
   // 阶段状态更新（提前声明：pollForCompletion / handleResumeProject 等闭包先于其使用点定义）
   const updateStageState = useCallback((stageId: string, update: Partial<StageState>) => {
@@ -916,13 +957,16 @@ export default function WorkflowPanel() {
       // 停止点以 URL target 与后端 current_stage 为准：不能用第一个 waiting 阶段，
       // 否则下游因占位条目尚未执行而 waiting 时会误跳到 video_generation。
       const lastCompleted = [...stageOrder].reverse().find(s => stageStates[s]?.status === 'completed');
-      const stage = selectResumeStage({
+      let stage = selectResumeStage({
         targetStage,
         currentStage: currentStageFromSession,
         runningStage,
         lastCompleted,
         stageOrder: ALL_stageOrder,
       }) || stageOrder[0];
+      if (stage === 'video_generation' && !(await checkVideoGate(sid))) {
+        stage = videoFallbackStage();
+      }
       setActiveStage(stage);
       // 同会话快路径也要把 session/stage 写回地址栏：从历史卡片进入时若 sessionRef 已被
       // enterSession 同步置位但 router.push 尚未生效，早退原本只改内存不写 URL，会让
@@ -1067,6 +1111,9 @@ export default function WorkflowPanel() {
       if (!finalStage) {
         finalStage = knownCurrentStage || (completedStages.length > 0 ? completedStages[completedStages.length - 1] : stageOrder[0]);
       }
+      if (finalStage === 'video_generation' && !(await checkVideoGate(sid))) {
+        finalStage = videoFallbackStage();
+      }
       commitSessionView(token, { activeStage: finalStage });
       // 整体替换：仅当确实换了会话才会走到这里（同 sid 已走上面的早退），
       // 它会把 SSE 驱动的进度打回后端快照值——属预期且已记入 design D7 的闪烁说明。
@@ -1103,7 +1150,7 @@ export default function WorkflowPanel() {
 
   // ── 返回首页 ──
   // 处理阶段点击，更新 URL
-  const handleStageClick = (stage: string) => {
+  const applyStageNavigation = (stage: string) => {
     setActiveStage(stage);
     // 判据用 sessionRef 而非 sessionId state：从历史进入时 state 可能因竞态尚未水合，
     // 但 ref 在 enterSession 里同步写入，能保证阶段按钮始终把 session/stage 写回地址栏。
@@ -1111,6 +1158,16 @@ export default function WorkflowPanel() {
     if (sid) {
       router.push(buildWorkflowUrl(searchParams.toString(), sid, stage));
     }
+  };
+
+  const handleStageClick = (stage: string) => {
+    if (stage === 'video_generation') {
+      void (async () => {
+        if (await checkVideoGate(sessionRef.current)) applyStageNavigation(stage);
+      })();
+      return;
+    }
+    applyStageNavigation(stage);
   };
 
   // 检查 URL 参数，加载指定的 session 和阶段
@@ -1337,6 +1394,9 @@ export default function WorkflowPanel() {
   // 本链下一个阶段会捕获到新归属的令牌并把旧会话数据写进当前界面（design D9）。
   const runStage = async (token: SessionToken, sid: string, stageId: string, inputData: Record<string, unknown>) => {
     if (stoppedRef.current) throw new Error('Stopped');
+    if (stageId === 'video_generation' && !(await checkVideoGate(sid))) {
+      throw new Error('video_users_full');
+    }
     commitStageState(token, stageId, { status: 'running', progress: 0, progressMessage: '启动中...', error: null, lastRun: null, missingInputs: null });
     commitSessionView(token, { activeStage: stageId });
 
@@ -1502,6 +1562,16 @@ export default function WorkflowPanel() {
         throw error;
       }
       if ((error as { name?: string }).name !== 'AbortError') {
+        const gateReason = videoGateReasonFromError(error);
+        if (gateReason) {
+          setVideoGate({ reason: gateReason, limit: 0, activeUsers: 0 });
+          commitStageState(token, stageId, {
+            status: 'waiting',
+            error: null,
+            progressMessage: '等待确认',
+          });
+          throw error;
+        }
         if (error instanceof ModelUnavailableError) {
           // 预检失败：刷新阶段产物（种子化条目）并弹出上传兜底引导
           showModelUnavailable(token, sid, stageId, error.detail);
@@ -1604,6 +1674,7 @@ export default function WorkflowPanel() {
 
       for (const stageId of stageOrder) {
         if (stoppedRef.current) break;
+        if (stageId === 'video_generation' && !(await checkVideoGate(result.session_id))) break;
         await runStage(token, result.session_id, stageId, inputData);
 
         // 剧本生成完成后，用实际场景数更新 scene_number
@@ -1835,6 +1906,7 @@ export default function WorkflowPanel() {
             continue;
           }
 
+          if (nextStage === 'video_generation' && !(await checkVideoGate(sessionId))) break;
           await runStage(token, sessionId, nextStage, inputData);
 
           const status = await getProjectStatus(sessionId);
@@ -2103,7 +2175,10 @@ export default function WorkflowPanel() {
         await syncAfterStreamLoss(token, sessionId as string, stageId);
       } else {
         console.error('Intervention error:', error);
-        if (error instanceof ModelUnavailableError) {
+        const gateReason = videoGateReasonFromError(error);
+        if (gateReason) {
+          setVideoGate({ reason: gateReason, limit: 0, activeUsers: 0 });
+        } else if (error instanceof ModelUnavailableError) {
           showModelUnavailable(token, sessionId as string, stageId, error.detail);
         } else if (!isBackgroundItemRegeneration) {
           const message = (error as Error).message || '修改请求失败';
@@ -2280,6 +2355,7 @@ export default function WorkflowPanel() {
       setOperationNotice('阶段列表加载中，请稍后再试。');
       return;
     }
+    if (stageId === 'video_generation' && !(await checkVideoGate(sessionId))) return;
     const token = currentToken();
     stoppedRef.current = false;
     chainRunningRef.current = true;
@@ -2357,6 +2433,7 @@ export default function WorkflowPanel() {
       setOperationNotice('阶段列表加载中，请稍后再试。');
       return;
     }
+    if (stageId === 'video_generation' && !(await checkVideoGate(sessionId))) return;
     // 重生成的链起点：此令牌贯穿 getArtifact / runStage / getProjectStatus 后的全部写入（design D9）
     const token = currentToken();
     stoppedRef.current = false;
@@ -2884,6 +2961,19 @@ export default function WorkflowPanel() {
             const target = modelFallback.stage;
             setModelFallback(null);
             if (sessionId) runStage(currentToken(), sessionId, target, {}).catch(() => {});
+          }}
+        />
+      )}
+
+      {videoGate && (
+        <VideoUserLimitDialog
+          reason={videoGate.reason}
+          limit={videoGate.limit}
+          activeUsers={videoGate.activeUsers}
+          onClose={() => setVideoGate(null)}
+          onBackToStoryboard={() => {
+            setVideoGate(null);
+            handleStageClick('storyboard');
           }}
         />
       )}

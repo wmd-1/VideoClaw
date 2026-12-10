@@ -34,7 +34,11 @@ from core.video_generation_service import (
     GrantService,
     default_grant_service,
 )
-from core.video_dispatch_errors import dispatch_error_payload
+from core.video_dispatch_errors import (
+    VIDEO_USER_SESSION_BUSY,
+    VIDEO_USERS_FULL,
+    dispatch_error_payload,
+)
 from core.video_batch_snapshot import BatchSnapshot, effective_members
 from core.video_instance_admission import ObservationSample
 from core.video_job_lifecycle import (
@@ -63,6 +67,8 @@ from db.repositories.video_dispatch import (
     ReservationError,
     SlotBusy,
     VideoDispatchRepo,
+    VideoUserLimit,
+    VideoUserSessionBusy,
 )
 
 logger = logging.getLogger(__name__)
@@ -119,6 +125,8 @@ class PoolRuntime:
     revision: str
     dispatch_enabled: bool
     global_limit: int
+    max_active_video_users: int
+    max_active_sessions_per_user: int
     profiles: Mapping[str, RuntimeProfile]
     instances: Mapping[str, RuntimeInstance]
     qualified: FrozenSet[str]
@@ -643,6 +651,19 @@ class DispatchService:
                     error_code="dispatch_disabled",
                 )
             job_rows = list(jobs)
+            max_active_owners = 0
+            max_sessions_per_owner = 0
+            if any(
+                str(row.get("source_kind") or "") != "qualification"
+                for row in job_rows
+            ):
+                max_active_owners = self.max_active_video_users()
+                max_sessions_per_owner = self.max_active_sessions_per_user()
+                if self._configuration_error:
+                    raise DispatchUnavailable(
+                        "资源池配置不可用，拒绝新派发",
+                        error_code="pool_configuration_error",
+                    )
             drained = {
                 str(row.get("profile_id") or "")
                 for row in job_rows
@@ -682,9 +703,21 @@ class DispatchService:
                     jobs=job_rows,
                     queue_timeout_seconds=queue_timeout_seconds,
                     max_queued_jobs=max_queued_jobs,
+                    max_active_owners=max_active_owners,
+                    max_sessions_per_owner=max_sessions_per_owner,
                 )
                 self._wake()
                 return result
+            except VideoUserSessionBusy as exc:
+                raise DispatchUnavailable(
+                    "每个用户同时只能生成一个视频，请稍后再试",
+                    error_code=VIDEO_USER_SESSION_BUSY,
+                ) from exc
+            except VideoUserLimit as exc:
+                raise DispatchUnavailable(
+                    "当前视频生成用户已达上限，请稍后再试",
+                    error_code=VIDEO_USERS_FULL,
+                ) from exc
             except QueueFull as exc:
                 raise DispatchUnavailable(
                     "调度队列已满，暂不受理新作业", error_code="queue_full"
@@ -694,17 +727,63 @@ class DispatchService:
 
     # ── 运行时快照 ──
 
+    def _pool_data(self) -> Tuple[Mapping[str, Any], str]:
+        """加载池配置；损坏时保留最后有效快照，否则拒绝新派发。"""
+        try:
+            data, revision = self._pool_loader()
+            self._last_pool = (data, revision)
+            self._configuration_error = False
+            return data, revision
+        except ValueError:
+            self._configuration_error = True
+            if self._last_pool is None:
+                raise DispatchUnavailable(
+                    "资源池配置不可用，拒绝新派发",
+                    error_code="pool_configuration_error",
+                )
+            return self._last_pool
+
+    def max_active_video_users(self) -> int:
+        """同时允许存在未终态视频作业的用户数；0 表示不限制。"""
+        data, _revision = self._pool_data()
+        dispatch = data.get("video_dispatch") if isinstance(data, Mapping) else {}
+        value = dispatch.get("max_active_video_users") if isinstance(dispatch, Mapping) else None
+        return _nonnegative_int(value)
+
+    def max_active_sessions_per_user(self) -> int:
+        """每个用户允许的未终态视频 session 数；0 表示不限制。"""
+        data, _revision = self._pool_data()
+        dispatch = data.get("video_dispatch") if isinstance(data, Mapping) else {}
+        value = (
+            dispatch.get("max_active_sessions_per_user")
+            if isinstance(dispatch, Mapping)
+            else None
+        )
+        return _nonnegative_int(value)
+
+    def video_user_admission(
+        self, owner: str, session_id: Optional[str] = None
+    ) -> Tuple[int, int, bool, bool]:
+        """返回(用户上限, 活跃用户数, 当前 owner 是否活跃, 当前 session 是否被别的 session 占用)。"""
+        limit = self.max_active_video_users()
+        owner = str(owner or "")
+        owners = self._repo.active_video_owner_keys()
+        sessions = self._repo.active_video_sessions(owner)
+        requested = (
+            ("workflow", str(session_id or "")) if session_id else None
+        )
+        current_session_active = bool(requested and requested in sessions)
+        session_blocked = (
+            self.max_active_sessions_per_user() > 0
+            and bool(sessions)
+            and bool(requested)
+            and not current_session_active
+        )
+        return limit, len(owners), owner in owners, session_blocked
+
     def runtime(self) -> PoolRuntime:
         try:
-            try:
-                data, revision = self._pool_loader()
-                self._last_pool = (data, revision)
-                self._configuration_error = False
-            except ValueError:
-                self._configuration_error = True
-                if self._last_pool is None:
-                    raise DispatchUnavailable("资源池配置不可用，拒绝新派发", error_code="pool_configuration_error")
-                data, revision = self._last_pool
+            data, revision = self._pool_data()
             qualification_rows = self._repo.qualifications()
             occupied = self._repo.active_resource_keys()
             quarantined = self._repo.quarantined_resource_keys()
@@ -3127,6 +3206,12 @@ def build_pool_runtime(
         revision=str(revision),
         dispatch_enabled=bool(dispatch_enabled),
         global_limit=_clamp_int(dispatch.get("max_running_jobs"), default=8),
+        max_active_video_users=_nonnegative_int(
+            dispatch.get("max_active_video_users")
+        ),
+        max_active_sessions_per_user=_nonnegative_int(
+            dispatch.get("max_active_sessions_per_user")
+        ),
         profiles=profiles,
         instances=instances,
         qualified=frozenset(str(item) for item in qualified),
@@ -3158,6 +3243,15 @@ def _positive_int(value: Any, *, default: int, minimum: int = 1, maximum: int) -
     except (TypeError, ValueError):
         parsed = int(default)
     return max(minimum, min(maximum, parsed))
+
+
+def _nonnegative_int(value: Any, *, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return max(0, int(default))
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return max(0, int(default))
 
 
 def _clamp_int(value: Any, *, default: int, minimum: int = 1, maximum: int = 8) -> int:

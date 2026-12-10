@@ -15,6 +15,8 @@ POOL_UNAVAILABLE = "pool_unavailable"
 DISPATCH_DISABLED = "dispatch_disabled"
 QUEUE_FULL = "queue_full"
 QUEUE_TIMEOUT = "queue_timeout"
+VIDEO_USERS_FULL = "video_users_full"
+VIDEO_USER_SESSION_BUSY = "video_user_session_busy"
 POOL_CONFIGURATION_ERROR = "pool_configuration_error"
 POOL_DRAINING = "pool_draining"
 
@@ -33,6 +35,8 @@ HTTP_STATUS_BY_ERROR = {
     DISPATCH_DISABLED: 409,
     QUEUE_TIMEOUT: 409,
     QUEUE_FULL: 429,
+    VIDEO_USERS_FULL: 429,
+    VIDEO_USER_SESSION_BUSY: 429,
     POOL_CONFIGURATION_ERROR: 400,
     POOL_DRAINING: 409,
 }

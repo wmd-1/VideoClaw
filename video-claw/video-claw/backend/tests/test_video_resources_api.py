@@ -988,6 +988,67 @@ def test_default_recommendation_and_dispatchable_state(client, monkeypatch, tmp_
     assert after["profiles"][0]["state"] == "ready"
     assert after["profiles"][0]["dispatchable"] is True
 
+def test_profiles_report_video_user_and_session_gate(client, monkeypatch, tmp_path):
+    path = _install(monkeypatch, tmp_path)
+    values = _pool()
+    values["video_dispatch"]["max_active_video_users"] = 2
+    values["video_dispatch"]["max_active_sessions_per_user"] = 1
+    write_pool_config(path, values)
+
+    repo = VideoDispatchRepo()
+    alice = make_owner_key("alice-gate")
+    bob = make_owner_key("bob-gate")
+    owners = [alice, bob]
+    try:
+        for owner, login, session_id in (
+            (alice, "alice-gate", "session-a"),
+            (bob, "bob-gate", "session-b"),
+        ):
+            repo.enqueue_batch(
+                owner=owner,
+                batch_id=f"b-{session_id}",
+                jobs=[{
+                    "request_key": f"rk-{session_id}",
+                    "item_id": "seg-1",
+                    "source_kind": "workflow",
+                    "source_id": session_id,
+                    "execution_id": f"exec-{session_id}",
+                    "dispatch_mode": "auto",
+                    "profile_id": "pool",
+                    "snapshot_json": {"owner_login": login},
+                }],
+            )
+
+        carol = client.get(
+            "/api/video/profiles?session_id=session-c",
+            headers={"X-User-Login-Name": "carol-gate"},
+        ).json()
+        assert carol["active_video_users"] == 2
+        assert carol["video_gate_blocked"] is True
+        assert carol["per_user_session_blocked"] is False
+
+        alice_other = client.get(
+            "/api/video/profiles?session_id=session-b",
+            headers={"X-User-Login-Name": "alice-gate"},
+        ).json()
+        assert alice_other["current_user_active"] is True
+        assert alice_other["current_user_active_sessions"] == 1
+        assert alice_other["per_user_session_blocked"] is True
+
+        alice_same = client.get(
+            "/api/video/profiles?session_id=session-a",
+            headers={"X-User-Login-Name": "alice-gate"},
+        ).json()
+        assert alice_same["current_session_active"] is True
+        assert alice_same["per_user_session_blocked"] is False
+        assert alice_same["video_gate_blocked"] is False
+    finally:
+        with database.get_pool().connection() as conn:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM video_dispatch_jobs WHERE owner = ANY(%s)", (owners,))
+
+
 def test_profiles_aggregate_real_probe_observation(client, monkeypatch, tmp_path):
     from types import SimpleNamespace
 

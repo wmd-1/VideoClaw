@@ -236,6 +236,11 @@ video_dispatch:
   max_running_jobs: 8
   # max_running_jobs：所有受管在途尝试的全局上限（1–8 的整数）。
   # auto 单执行并发来自池合格槽位/策略，不使用任一成员的 concurrency=1。
+  # 同时允许存在视频作业的用户数；0 表示不限制。
+  max_active_video_users: 0
+  # 每个用户同时允许的未终态视频 session 数；0 表示不限制。
+  # 设为 1 时，同一用户已有另一个 session 在生成视频会被拒绝。
+  max_active_sessions_per_user: 0
   # 仅供无用户显式偏好的新执行解析；不覆盖偏好，不改变已入队作业。
   # 运行时 YAML 默认必须为 default_profiles: {}、两个资源列表为空，
   # 不能从默认常量带回悬空推荐；本八实例样例保留下面的有效推荐。

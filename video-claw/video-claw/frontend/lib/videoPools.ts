@@ -34,11 +34,20 @@ export interface VideoProfilesPayload {
   profiles_file?: string;
   has_default_recommendation: boolean;
   recommendation_reason: string;
+  max_active_video_users?: number;
+  max_active_sessions_per_user?: number;
+  active_video_users?: number;
+  current_user_active?: boolean;
+  video_gate_blocked?: boolean;
+  current_user_active_sessions?: number;
+  current_session_active?: boolean;
+  per_user_session_blocked?: boolean;
   profiles: VideoProfile[];
 }
 
-export async function fetchVideoProfiles(): Promise<VideoProfilesPayload> {
-  const resp = await apiFetch('/api/video/profiles');
+export async function fetchVideoProfiles(sessionId?: string): Promise<VideoProfilesPayload> {
+  const query = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+  const resp = await apiFetch(`/api/video/profiles${query}`);
   if (!resp.ok) {
     throw new Error('读取视频资源池失败');
   }

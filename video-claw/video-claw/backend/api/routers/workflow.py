@@ -534,6 +534,58 @@ _VIDEO_MODE_LABELS = {
 }
 
 
+def _preflight_video_user_gate(
+    stage: str, user: CurrentUser, session_id: str
+) -> None:
+    """视频阶段开始前检查用户数/单用户单 session 门禁，避免启动后再报错。"""
+    if stage != "video_generation":
+        return
+    from core.video_dispatch_errors import (
+        ACTION_RETRY,
+        VIDEO_USER_SESSION_BUSY,
+        VIDEO_USERS_FULL,
+        VideoDispatchDetail,
+    )
+    from core.video_dispatch_runtime import get_dispatch_runtime
+
+    runtime = get_dispatch_runtime()
+    if runtime is None:
+        return
+    admission = getattr(runtime.service, "video_user_admission", None)
+    if not callable(admission):
+        return
+    try:
+        limit, active, current_active, session_blocked = admission(
+            str(user.owner_key), str(session_id or "")
+        )
+    except Exception as exc:  # noqa: BLE001 - 准入不可判定时拒绝启动新阶段
+        raise HTTPException(
+            status_code=503, detail="视频用户准入检查失败，请稍后重试"
+        ) from exc
+    if session_blocked:
+        raise HTTPException(
+            status_code=429,
+            detail=VideoDispatchDetail(
+                error_code=VIDEO_USER_SESSION_BUSY,
+                reason="每个用户同时只能生成一个视频，请稍后再试",
+                mode="auto",
+                stage=stage,
+                actions=[ACTION_RETRY],
+            ).payload(),
+        )
+    if limit > 0 and active >= limit and not current_active:
+        raise HTTPException(
+            status_code=429,
+            detail=VideoDispatchDetail(
+                error_code=VIDEO_USERS_FULL,
+                reason="当前视频生成用户已达上限，请稍后再试",
+                mode="auto",
+                stage=stage,
+                actions=[ACTION_RETRY],
+            ).payload(),
+        )
+
+
 def _preflight_video_task_capability(stage: str, field: str, model: str, values: dict) -> None:
     """视频任务能力预检：推导会话模式在主流程中可能下发的 task，与模型声明集合比对。
 
@@ -889,6 +941,7 @@ async def execute_stage(
     _preflight_reference_mode_dependency(stage, input_data, state=state)
     _require_model_fields(input_data)
     _preflight_stage_models(stage, input_data)
+    _preflight_video_user_gate(stage, user, session_id)
 
     cancellation_check, on_disconnect = make_cancellation(workflow_engine, session_id)
     progress_events, event_trigger, progress_callback = make_progress_channel()
@@ -1163,6 +1216,7 @@ async def intervene(
     input_data["video_generation_mode"] = _authoritative_session_mode(state)
     _preflight_reference_mode_dependency(req.stage, input_data, state=state)
     _preflight_stage_models(req.stage, input_data)
+    _preflight_video_user_gate(req.stage, user, session_id)
 
     cancellation_check, on_disconnect = make_cancellation(workflow_engine, session_id)
     progress_events, event_trigger, progress_callback = make_progress_channel()

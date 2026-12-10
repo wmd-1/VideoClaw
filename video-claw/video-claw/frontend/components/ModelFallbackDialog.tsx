@@ -96,6 +96,16 @@ const ERROR_CODE_COPY: Record<string, FallbackCopy> = {
     title: '视频资源排队已满',
     body: '当前排队作业较多，可稍后重试，或切换到手动指定模型；已完成的片段不会重做。',
   },
+  video_users_full: {
+    ...POOL_COPY,
+    title: '视频资源拥堵',
+    body: '当前同时生成视频的用户已达上限，请稍后再试。',
+  },
+  video_user_session_busy: {
+    ...POOL_COPY,
+    title: '视频资源拥堵',
+    body: '每个用户同时只能生成一个视频，请等待当前会话完成或停止后再试。',
+  },
   pool_draining: {
     ...POOL_COPY,
     title: '视频资源池正在排空',

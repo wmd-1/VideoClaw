@@ -96,6 +96,8 @@ def _pool_data(
     instances: List[dict],
     profiles: List[dict],
     max_running: int = 8,
+    max_active_users: int = 0,
+    max_sessions_per_user: int = 0,
 ) -> dict:
     return {
         "video_dispatch": {
@@ -104,6 +106,8 @@ def _pool_data(
             "queue_timeout_seconds": 3600,
             "max_queued_jobs": 1000,
             "max_running_jobs": max_running,
+            "max_active_video_users": max_active_users,
+            "max_active_sessions_per_user": max_sessions_per_user,
         },
         "video_profiles": profiles,
         "video_instances": instances,
@@ -1317,6 +1321,132 @@ def test_queue_timeout_and_pool_offline_fail_without_post():
     assert report.posts == 0
     assert offline_service._repo.count_queued() == 0
     assert offline_service._repo.list_active_attempts() == []
+
+
+def test_enqueue_fail_closed_when_pool_config_broken_after_last_good_snapshot():
+    data = _pool_data(
+        instances=[_instance("i1", "gpu-1")],
+        profiles=[_profile("p1", ["i1"])],
+    )
+    service = _service(data)
+    service._last_pool = (data, compute_revision(data))
+
+    def broken_loader():
+        raise ValueError("broken yaml")
+
+    service._pool_loader = broken_loader
+    with pytest.raises(DispatchUnavailable) as exc:
+        _enqueue(
+            service, owner="a", batch_id="broken-config", snapshot=_snapshot(["i1"])
+        )
+    assert exc.value.error_code == "pool_configuration_error"
+    assert service._repo.count_queued() == 0
+
+
+def test_max_active_video_users_blocks_new_owner_but_allows_existing():
+    data = _pool_data(
+        instances=[_instance("i1", "gpu-1")],
+        profiles=[_profile("p1", ["i1"])],
+        max_active_users=2,
+    )
+    service = _service(data)
+
+    def job(batch: str, item: str, source: str) -> dict:
+        return {
+            "request_key": batch,
+            "item_id": item,
+            "source_kind": "workflow",
+            "source_id": source,
+            "execution_id": f"exec-{batch}",
+            "dispatch_mode": "auto",
+            "profile_id": "p1",
+            "profile_revision": 1,
+            "snapshot_json": _snapshot(["i1"]),
+        }
+
+    service.enqueue_batch(
+        owner="a", batch_id="a1", jobs=[job("a1", "i1", "session-a")],
+        queue_timeout_seconds=3600, max_queued_jobs=1000,
+    )
+    service.enqueue_batch(
+        owner="b", batch_id="b1", jobs=[job("b1", "i1", "session-b")],
+        queue_timeout_seconds=3600, max_queued_jobs=1000,
+    )
+    with pytest.raises(DispatchUnavailable) as exc:
+        service.enqueue_batch(
+            owner="c", batch_id="c1", jobs=[job("c1", "i1", "session-c")],
+            queue_timeout_seconds=3600, max_queued_jobs=1000,
+        )
+    assert exc.value.error_code == "video_users_full"
+
+    # 已有活跃作业的用户可以继续提交，不占新用户名额。
+    service.enqueue_batch(
+        owner="a", batch_id="a2", jobs=[job("a2", "i2", "session-a")],
+        queue_timeout_seconds=3600, max_queued_jobs=1000,
+    )
+
+    # 资格诊断作业不进入用户名额。
+    service.enqueue_batch(
+        owner="system:qualification",
+        batch_id="qual",
+        jobs=[{
+            **job("qual", "diag", "instance-1"),
+            "source_kind": "qualification",
+        }],
+        queue_timeout_seconds=3600,
+        max_queued_jobs=1000,
+    )
+
+
+def test_max_active_sessions_per_user_blocks_second_session():
+    data = _pool_data(
+        instances=[_instance("i1", "gpu-1")],
+        profiles=[_profile("p1", ["i1"])],
+        max_sessions_per_user=1,
+    )
+    service = _service(data)
+
+    def job(batch: str, item: str, source: str) -> dict:
+        return {
+            "request_key": batch,
+            "item_id": item,
+            "source_kind": "workflow",
+            "source_id": source,
+            "execution_id": f"exec-{batch}",
+            "dispatch_mode": "auto",
+            "profile_id": "p1",
+            "profile_revision": 1,
+            "snapshot_json": _snapshot(["i1"]),
+        }
+
+    first = service.enqueue_batch(
+        owner="a", batch_id="a1", jobs=[job("a1", "i1", "session-a")],
+        queue_timeout_seconds=3600, max_queued_jobs=1000,
+    ).jobs[0]
+    service.enqueue_batch(
+        owner="a", batch_id="a2", jobs=[job("a2", "i2", "session-a")],
+        queue_timeout_seconds=3600, max_queued_jobs=1000,
+    )
+    with pytest.raises(DispatchUnavailable) as exc:
+        service.enqueue_batch(
+            owner="a", batch_id="a3", jobs=[job("a3", "i3", "session-b")],
+            queue_timeout_seconds=3600, max_queued_jobs=1000,
+        )
+    assert exc.value.error_code == "video_user_session_busy"
+
+    # 第一个 session 全部终态后，允许开启第二个 session。
+    service._repo.set_job_state(
+        job_id=first["job_id"], state="succeeded", expected_states=("queued",)
+    )
+    service._repo.set_job_state(
+        job_id=service._repo.get_job_by_request("a", "a2", "i2")["job_id"],
+        state="succeeded",
+        expected_states=("queued",),
+    )
+    service.enqueue_batch(
+        owner="a", batch_id="b3", jobs=[job("b3", "i1", "session-b")],
+        queue_timeout_seconds=3600, max_queued_jobs=1000,
+    )
 
 
 def test_request_cancel_source_persists_only_non_terminal_jobs():

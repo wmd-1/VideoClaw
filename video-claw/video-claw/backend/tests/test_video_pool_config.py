@@ -152,9 +152,32 @@ def test_unknown_and_type_errors_are_rejected():
         normalize_pool_config(raw)
 
     raw = _raw_config()
+    raw["video_dispatch"]["max_active_video_users"] = -1
+    with pytest.raises(VideoPoolConfigError, match="不能小于 0"):
+        normalize_pool_config(raw)
+
+    raw = _raw_config()
+    raw["video_dispatch"]["max_active_sessions_per_user"] = True
+    with pytest.raises(VideoPoolConfigError, match="整数"):
+        normalize_pool_config(raw)
+
+    raw = _raw_config()
     raw["video_dispatch"]["default_mode"] = "manual"
     with pytest.raises(VideoPoolConfigError, match="只支持 auto"):
         normalize_pool_config(raw)
+
+
+def test_active_video_user_and_session_limits_are_normalized():
+    raw = _raw_config()
+    raw["video_dispatch"]["max_active_video_users"] = 3
+    raw["video_dispatch"]["max_active_sessions_per_user"] = 1
+    data = normalize_pool_config(raw)
+    assert data["video_dispatch"]["max_active_video_users"] == 3
+    assert data["video_dispatch"]["max_active_sessions_per_user"] == 1
+
+    raw = _raw_config()
+    assert normalize_pool_config(raw)["video_dispatch"]["max_active_video_users"] == 0
+    assert normalize_pool_config(raw)["video_dispatch"]["max_active_sessions_per_user"] == 0
 
 
 def test_default_profile_must_exist_and_declare_mode():

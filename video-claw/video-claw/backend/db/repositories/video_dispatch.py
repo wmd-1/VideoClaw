@@ -45,6 +45,14 @@ class QueueFull(DispatchQueueError):
     """排队容量不足，整批未受理。"""
 
 
+class VideoUserLimit(DispatchQueueError):
+    """同时存在视频作业的用户数已达配置上限。"""
+
+
+class VideoUserSessionBusy(DispatchQueueError):
+    """同一用户已有另一个 session 的视频作业未终态。"""
+
+
 class SlotBusy(DispatchQueueError):
     """目标物理槽已被其他 attempt 占用。"""
 
@@ -72,6 +80,8 @@ class VideoDispatchRepo:
         jobs: Iterable[Dict[str, Any]],
         queue_timeout_seconds: int = DEFAULT_QUEUE_TIMEOUT_SECONDS,
         max_queued_jobs: int = DEFAULT_MAX_QUEUED_JOBS,
+        max_active_owners: int = 0,
+        max_sessions_per_owner: int = 0,
     ) -> EnqueueResult:
         """原子受理整批；同键同输入返回原记录，同键不同输入抛 DispatchConflict。"""
         owner = str(owner or "").strip()
@@ -122,6 +132,60 @@ class VideoDispatchRepo:
                             raise DispatchConflict(
                                 "同一会话片段已有在途作业，拒绝重复提交"
                             )
+
+                    video_items = [
+                        item for item in to_insert
+                        if str(item.get("source_kind") or "") != "qualification"
+                    ]
+                    if video_items:
+                        requested = {
+                            (
+                                str(item.get("source_kind") or ""),
+                                str(item.get("source_id") or ""),
+                            )
+                            for item in video_items
+                        }
+                        if len(requested) > 1:
+                            raise VideoUserSessionBusy(
+                                "同一批次不能包含多个视频 session"
+                            )
+                        if max_sessions_per_owner > 0:
+                            # 同一用户只允许一个未终态 session；同 session 追加作业不拦。
+                            cur.execute(
+                                "SELECT DISTINCT source_kind, source_id "
+                                "FROM video_dispatch_jobs "
+                                "WHERE owner = %s AND source_kind <> 'qualification' "
+                                "AND state NOT IN ('succeeded', 'failed', 'cancelled')",
+                                (owner,),
+                            )
+                            active_sessions = {
+                                (str(row["source_kind"]), str(row["source_id"] or ""))
+                                for row in cur.fetchall()
+                            }
+                            if active_sessions and active_sessions != requested:
+                                raise VideoUserSessionBusy(
+                                    "同一用户同时只能生成一个视频"
+                                )
+                        if max_active_owners > 0:
+                            cur.execute(
+                                "SELECT COUNT(DISTINCT owner) AS count "
+                                "FROM video_dispatch_jobs "
+                                "WHERE owner <> %s AND source_kind <> 'qualification' "
+                                "AND state NOT IN ('succeeded', 'failed', 'cancelled')",
+                                (owner,),
+                            )
+                            other_active = int(cur.fetchone()["count"] or 0)
+                            cur.execute(
+                                "SELECT 1 FROM video_dispatch_jobs "
+                                "WHERE owner = %s AND source_kind <> 'qualification' "
+                                "AND state NOT IN ('succeeded', 'failed', 'cancelled') "
+                                "LIMIT 1",
+                                (owner,),
+                            )
+                            current_active = cur.fetchone() is not None
+                            if other_active >= max_active_owners and not current_active:
+                                raise VideoUserLimit("当前视频生成用户已达上限")
+
                     cur.execute(
                         "SELECT COUNT(*) AS count FROM video_dispatch_jobs WHERE state = 'queued'"
                     )
@@ -1007,6 +1071,32 @@ class VideoDispatchRepo:
                     """
                 )
                 return {str(row["owner"]): int(row["count"]) for row in cur.fetchall()}
+
+    def active_video_owner_keys(self) -> set[str]:
+        """当前有未终态视频作业的 owner（不含资格诊断作业）。"""
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT DISTINCT owner FROM video_dispatch_jobs "
+                    "WHERE source_kind <> 'qualification' "
+                    "AND state NOT IN ('succeeded', 'failed', 'cancelled')"
+                )
+                return {str(row["owner"]) for row in cur.fetchall()}
+
+    def active_video_sessions(self, owner: str) -> set[tuple[str, str]]:
+        """某 owner 当前未终态视频作业的 source session 集合。"""
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT DISTINCT source_kind, source_id FROM video_dispatch_jobs "
+                    "WHERE owner = %s AND source_kind <> 'qualification' "
+                    "AND state NOT IN ('succeeded', 'failed', 'cancelled')",
+                    (str(owner),),
+                )
+                return {
+                    (str(row["source_kind"]), str(row["source_id"] or ""))
+                    for row in cur.fetchall()
+                }
 
     def job_counts_by_profile(self) -> Dict[str, Dict[str, int]]:
         with transaction() as conn:
