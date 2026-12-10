@@ -175,6 +175,7 @@ VideoClaw/
 - 组件：`components/stages/` 对应各阶段的交互 UI（ScriptStage / CharacterStage / StoryboardStage / ReferenceStage / VideoStage / PostProductionStage，及 StageProgress / StageActions / ImageLightbox / RewriteResultBadge）；`components/Sandbox/`、`components/pipelines/PipelinePage.tsx`。
 - 数据层：`lib/workflowApi.ts` 封装工作流 REST 调用；`lib/modelRegistry.ts` + `config/models.ts` 维护模型清单与能力标签展示。
 - 代理：`next.config.ts` 通过 server 端 rewrites 把 `/api/*`、`/code/*` 同源转发到 `BACKEND_INTERNAL_URL`（默认 `http://127.0.0.1:8000`；Docker 内为 `http://backend:8000`）。
+- 浏览器基线：最低 **Chrome 108**（内网内核）。`package.json` 将 `browserslist` 固定为 `chrome >= 108`，`scripts/check-chrome108.mjs` 在 `prebuild`/`postbuild` 强制校验源码与产物 CSS；禁用清单、替代写法与门禁边界见 [前端 README](video-claw/video-claw/frontend/README.md#浏览器基线chrome-108)，决策记录见 [docs/decisions](docs/decisions/决策：前端浏览器基线定为 Chrome%20108.md)。
 
 ### 多端集成
 
