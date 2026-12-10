@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Script from "next/script";
 import AppShell from "@/components/AppShell";
+import ClientLogBridge from "@/components/ClientLogBridge";
 import { BASE_PATH } from "@/lib/basePathConfig";
 import { IdentityProvider } from "@/lib/identityGuard";
 import "./globals.css";
@@ -26,6 +27,7 @@ export default function RootLayout({
       <body
         className="antialiased"
       >
+        <ClientLogBridge />
         <IdentityProvider>
           <AppShell>{children}</AppShell>
         </IdentityProvider>

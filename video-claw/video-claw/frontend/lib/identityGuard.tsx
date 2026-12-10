@@ -3,6 +3,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import IdentityMissing from "@/components/IdentityMissing";
 import { withBasePath } from "@/lib/basePath";
+import { logClientEvent, sanitizeUrlForLog } from "@/lib/clientLogger";
 import {
   getLoginName,
   getUrlLogin,
@@ -38,8 +39,25 @@ function resolveRequestTarget(input: RequestInfo | URL): RequestInfo | URL {
   return input;
 }
 
+function requestLabel(input: RequestInfo | URL): string {
+  if (typeof input === "string") return input;
+  if (input instanceof URL) return input.toString();
+  return input.url;
+}
+
 export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-  return fetch(resolveRequestTarget(input), { ...init, headers: identityHeaders(init?.headers) });
+  try {
+    const response = await fetch(resolveRequestTarget(input), { ...init, headers: identityHeaders(init?.headers) });
+    // 服务端 5xx 是后台排障的关键信号；4xx 属于业务分支，不记（避免轮询噪声）。
+    if (response.status >= 500) {
+      logClientEvent("error", "api_server_error", `${sanitizeUrlForLog(requestLabel(input))} -> ${response.status}`);
+    }
+    return response;
+  } catch (err) {
+    const label = sanitizeUrlForLog(requestLabel(input));
+    logClientEvent("error", "api_network_error", `${label} -> ${(err as Error)?.message || String(err)}`);
+    throw err;
+  }
 }
 
 type GuipGlobalInfo = { userInfo?: { loginName?: string } };

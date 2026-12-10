@@ -20,6 +20,8 @@ import requests  # noqa: E402 - sys.path 引导后导入
 
 from config import Config  # noqa: E402 - sys.path 引导后导入
 
+from core.log_context import escape_log_text  # noqa: E402 - sys.path 引导后导入
+
 logger = logging.getLogger(__name__)
 
 class SeedanceVideoClient:
@@ -133,7 +135,7 @@ class SeedanceVideoClient:
         )
         
         if not resp.ok:
-            logger.error(f"Seedance 提交失败: {resp.text}")
+            logger.error(f"Seedance 提交失败: {escape_log_text(resp.text, 500)}")
             resp.raise_for_status()
             
         data = resp.json()

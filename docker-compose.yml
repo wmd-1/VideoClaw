@@ -86,6 +86,12 @@ services:
       - ./data/config:/app/data
       # Persistent generated artifacts + session/task state.
       - ./data/code:/app/code
+      # 日志落宿主机 data/logs（与 data/minio 同级，迁移时随 data 一起拷贝）：
+      #   backend/backend.log  后端总日志（轮转）
+      #   frontend/frontend.log 浏览器上报日志（经 /api/client-logs 写入）
+      #   users/<login>.log    按用户（后端 + 前端）
+      #   sessions/<sid>.log   按会话
+      - ./data/logs:/app/logs
       # 入口脚本（只读挂载：调整启动行为无需重建镜像；容器重建后生效）
       - ./docker-entrypoint.sh:/app/docker-entrypoint.sh:ro
       # --- Source code (read-only) ---------------------------------------
@@ -132,6 +138,11 @@ services:
     depends_on:
       backend:
         condition: service_healthy
+    # 日志目录由 compose 以 root 创建，镜像默认用户 nextjs(uid 100) 无法写入；
+    # 仅为本服务放开 root（standalone 产物只读运行，不改镜像）。
+    user: "0:0"
+    # 入口包装：转发 Next.js stdout 给 docker logs，并落盘 /logs/server.log（按大小轮转）。
+    command: ["node", "/opt/frontend-log-runner.cjs"]
     environment:
       # Next.js standalone bakes the rewrite (proxy) targets into the build
       # output, so what counts is the value present at *build* time — set by the
@@ -151,6 +162,9 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      # 前端服务端日志包装脚本（只读）与日志目录（与后端共用 data/logs）
+      - ./scripts/frontend-log-runner.cjs:/opt/frontend-log-runner.cjs:ro
+      - ./data/logs/frontend:/logs
     ports:
       - "${FRONTEND_PORT:-3000}:3000"
 

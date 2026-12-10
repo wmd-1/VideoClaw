@@ -68,6 +68,7 @@ assert_single_process_premise()
 
 from api.routers import (  # noqa: E402 - sys.path 引导后导入
     analytics_router,
+    client_logs_router,
     configuration_router,
     files_router,
     health_router,
@@ -233,6 +234,7 @@ app.include_router(configuration_router)
 app.include_router(models_router)
 app.include_router(video_resources_router)
 app.include_router(analytics_router)
+app.include_router(client_logs_router)
 logger.info("API routers registered")
 
 

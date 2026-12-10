@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Set
 
 from core.agents.script_agent import ScriptWriterAgent
+from core.log_context import reset_session_context, set_session_context, set_user_context
 from db.repositories.commits import CommitConflict
 
 logger = logging.getLogger(__name__)
@@ -252,7 +253,20 @@ class CastSyncService:
                     if session_id in self._active:
                         self._dirty.add(session_id)
                         continue
-                await self._run_session(session_id)
+                # 后台工作者没有请求上下文：按会话绑定日志归属，退出复位避免串号。
+                token = set_session_context(session_id)
+                set_user_context("")
+                try:
+                    try:
+                        await self._run_session(session_id)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:  # noqa: BLE001 - 单 job 异常不能杀 worker
+                        # 必须在归属复位前记录：异常栈也要落进该会话/该用户的日志
+                        logger.exception("cast sync worker job failed: session=%s", session_id)
+                finally:
+                    set_user_context("")
+                    reset_session_context(token)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - 单 job 异常不能杀 worker
@@ -265,6 +279,8 @@ class CastSyncService:
             state = await asyncio.to_thread(self.engine.get_state, session_id)
             if state is None:
                 return
+            # 按会话 owner 补全用户归属（cast sync 无请求上下文）
+            set_user_context(str(getattr(state, "owner", "") or ""))
             record = self.engine._cast_reparse_record(state)
             if record.get("status") == "superseded":
                 promoted = await asyncio.to_thread(

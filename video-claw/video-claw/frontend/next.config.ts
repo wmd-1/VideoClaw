@@ -205,6 +205,11 @@ export default function nextConfig(phase: string): NextConfig {
           source: "/api/cache/:path*",
           destination: `${backendUrl}/api/cache/:path*`,
         },
+        // 浏览器日志上报（落盘 data/logs/frontend 与按用户/会话日志）
+        {
+          source: "/api/client-logs",
+          destination: `${backendUrl}/api/client-logs`,
+        },
         // 一键 pipeline API
         {
           source: "/api/pipelines",

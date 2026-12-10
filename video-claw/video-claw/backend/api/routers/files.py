@@ -10,6 +10,7 @@ from api.media_paths import resolve_uploaded_document
 from config import settings
 from core.identity import CurrentUser, get_current_user
 from core.image_upload_validation import validate_uploaded_image
+from core.log_context import escape_log_text
 from models.file_reader import FileReader
 
 logger = logging.getLogger(__name__)
@@ -146,5 +147,5 @@ def merge_uploaded_file_into_idea(
         prompt_fragment = FileReader.format_as_prompt(original_filename, content)
         idea = f"{idea}\n\n{prompt_fragment}"
     logger.info(f"成功处理上传文件: {full_path}")
-    logger.debug(f"文件内容预览:\n{content[:500]}")
+    logger.debug(f"文件内容预览: {escape_log_text(content, 500)}")
     return idea

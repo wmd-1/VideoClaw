@@ -29,6 +29,7 @@ from api.services.project_helpers import (
 from config import Config, settings
 from core.artifact_publisher import PublicationError
 from core.identity import CurrentUser, get_current_user
+from core.log_context import set_session_context
 from core.media_refs import MediaInputError, MediaNotFound, canonicalize_media_payload, canonicalize_media_value
 from core.orchestrator import validate_upload_identifier
 from core.ownership import assert_session_owner
@@ -762,6 +763,8 @@ async def start_project(req: ProjectStartRequest, user: CurrentUser = Depends(ge
     _require_model_fields(effective_values)
 
     session_id = str(int(time.time() * 1000))
+    # 新建会话尚未进入 URL 上下文：立即绑定日志归属，后续日志落 sessions/<sid>.log
+    set_session_context(session_id)
     dispatch_mode = str(effective_values.get("video_dispatch_mode") or "auto").strip().lower()
     if dispatch_mode not in {"auto", "manual"}:
         dispatch_mode = "auto"

@@ -26,6 +26,7 @@ from core.image_generation_defaults import (
     GENERATION_IMAGE_RATIO,
     GENERATION_IMAGE_RESOLUTION,
 )
+from core.log_context import escape_log_text
 from prompts.loader import load_prompt
 
 from .base_agent import AgentInterface
@@ -269,11 +270,11 @@ class ReferenceGeneratorAgent(AgentInterface):
                 context=context,
             )
             if not rewrite:
-                logger.info("Doctor skipped reference prompt rewrite: %s", diagnosis.get("reason"))
+                logger.info("Doctor skipped reference prompt rewrite: %s", escape_log_text(diagnosis.get("reason"), 300))
                 raise
 
             logger.info("Doctor rewrote reference prompt: reason_type=%s reason=%s",
-                        diagnosis.get("reason_type"), diagnosis.get("reason"))
+                        diagnosis.get("reason_type"), escape_log_text(diagnosis.get("reason"), 300))
             paths = img_client.generate_image(prompt=rewrite, model=model, **kwargs)
             if not paths:
                 raise RuntimeError("Image generation returned no output after doctor rewrite")
@@ -404,7 +405,7 @@ class ReferenceGeneratorAgent(AgentInterface):
                 if eval_result.get("evaluated") is False:
                     logger.warning(
                         "[%s] 评估不可用（%s），保留本次图片并停止重试",
-                        segment_id, eval_result.get("eval_status"),
+                        segment_id, escape_log_text(eval_result.get("eval_status"), 120),
                     )
                     eval_result["final_visual_prompt"] = current_visual_prompt
                     return segment_id, save_path, eval_result, rewrite_result
@@ -416,9 +417,9 @@ class ReferenceGeneratorAgent(AgentInterface):
                 else:
                     is_acceptable = not hard_failures and score >= 7
 
-                logger.info(f"[{segment_id}] 版本{version + 1}: 评分 {score}/10, {'✓通过' if is_acceptable else '✗不通过'}")
+                logger.info(f"[{segment_id}] 版本{version + 1}: 评分 {escape_log_text(score, 32)}/10, {'✓通过' if is_acceptable else '✗不通过'}")
                 if hard_failures:
-                    logger.warning(f"[{segment_id}] 硬性失败项: {hard_failures}")
+                    logger.warning(f"[{segment_id}] 硬性失败项: {escape_log_text(hard_failures, 500)}")
 
                 # 记录版本信息
                 eval_result["final_visual_prompt"] = current_visual_prompt
@@ -468,14 +469,14 @@ class ReferenceGeneratorAgent(AgentInterface):
                     logger.warning(
                         "[%s] VLM选择的最佳图仍有硬性失败项，保留为候选图供人工确认: %s",
                         segment_id,
-                        hard_failures,
+                        escape_log_text(hard_failures, 500),
                     )
                     return segment_id, best_path, best_eval, best_eval.get("rewrite_result") if isinstance(best_eval, dict) else None
                 # 低分但已有候选图属于可人工确认的软失败，保留最佳图作为候选，避免把阶段误标为 failed。
                 logger.warning(
                     "[%s] VLM选择的最佳图未达分数阈值，仍作为低分候选图保留: %s",
                     segment_id,
-                    best_eval.get("issues", []),
+                    escape_log_text(best_eval.get("issues", []), 500),
                 )
                 return segment_id, best_path, best_eval, best_eval.get("rewrite_result") if isinstance(best_eval, dict) else None
 
@@ -519,7 +520,7 @@ class ReferenceGeneratorAgent(AgentInterface):
         try:
             vlm = VLM()
             result = vlm.query(select_prompt, image_paths=image_paths, model=vlm_model)
-            logger.info(f"[{segment_id}] VLM选择结果: {result}")
+            logger.info(f"[{segment_id}] VLM选择结果: {escape_log_text(result, 500)}")
 
             # 解析 JSON 结果
             import re
@@ -888,7 +889,7 @@ class ReferenceGeneratorAgent(AgentInterface):
                                 logger.error(f"Error generating first-frame prompt for {segment_id}: {e}")
                                 ff_prompt = plot[:200]
 
-                        logger.info(f"[{segment_id}] first-frame prompt: {ff_prompt}...")
+                        logger.info(f"[{segment_id}] first-frame prompt: {escape_log_text(ff_prompt, 500)}...")
 
                         refs = self._collect_refs(seg, asset_map, char_id_map, setting_id_map)
                         char_desc, set_desc = self._get_descriptions(

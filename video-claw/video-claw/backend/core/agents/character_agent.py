@@ -38,6 +38,7 @@ from core.asset_quality import (
 from core.asset_quality import (
     existing_evaluations as _existing_evaluations_shared,
 )
+from core.log_context import escape_log_text
 from prompts.loader import load_prompt
 
 from .base_agent import AgentInterface
@@ -238,11 +239,11 @@ class CharacterDesignerAgent(AgentInterface):
                 context=context,
             )
             if not rewrite:
-                logger.info("Doctor skipped character prompt rewrite: %s", diagnosis.get("reason"))
+                logger.info("Doctor skipped character prompt rewrite: %s", escape_log_text(diagnosis.get("reason"), 300))
                 raise
 
             logger.info("Doctor rewrote character prompt: reason_type=%s reason=%s",
-                        diagnosis.get("reason_type"), diagnosis.get("reason"))
+                        diagnosis.get("reason_type"), escape_log_text(diagnosis.get("reason"), 300))
             paths = img_client.generate_image(prompt=rewrite, model=model, **kwargs)
             if not paths:
                 raise RuntimeError("Image generation returned no output after doctor rewrite")
@@ -462,7 +463,7 @@ class CharacterDesignerAgent(AgentInterface):
                 # 不把评估故障变成额外的生图费用（WF-11）。
                 if eval_result.get("evaluated") is False:
                     logger.warning(
-                        f"[{asset_type}] {name} 评估不可用（{eval_result.get('eval_status')}），"
+                        f"[{asset_type}] {name} 评估不可用（{escape_log_text(eval_result.get('eval_status'), 120)}），"
                         "保留本次图片并停止重试"
                     )
                     return asset_id, save_path, eval_result, rewrite_result
@@ -477,14 +478,14 @@ class CharacterDesignerAgent(AgentInterface):
                     is_acceptable = not hard_failures and score >= 7
 
                 if is_acceptable:
-                    logger.info(f"[{asset_type}] {name} ✓ VLM评估通过 - 评分: {score}/10")
+                    logger.info(f"[{asset_type}] {name} ✓ VLM评估通过 - 评分: {escape_log_text(score, 32)}/10")
                 else:
-                    logger.warning(f"[{asset_type}] {name} ✗ VLM评估不通过 - 评分: {score}/10")
-                    logger.warning(f"[{asset_type}] 问题: {issues}")
+                    logger.warning(f"[{asset_type}] {name} ✗ VLM评估不通过 - 评分: {escape_log_text(score, 32)}/10")
+                    logger.warning(f"[{asset_type}] 问题: {escape_log_text(issues, 500)}")
                     if hard_failures:
-                        logger.warning(f"[{asset_type}] 硬性失败项: {hard_failures}")
+                        logger.warning(f"[{asset_type}] 硬性失败项: {escape_log_text(hard_failures, 500)}")
                     if suggestion:
-                        logger.warning(f"[{asset_type}] 建议: {suggestion}")
+                        logger.warning(f"[{asset_type}] 建议: {escape_log_text(suggestion, 500)}")
 
                 # 检查是否需要重新生成
                 if is_acceptable:
@@ -648,7 +649,7 @@ class CharacterDesignerAgent(AgentInterface):
                 )
 
             result = vlm.query(select_prompt, image_paths=image_paths, model=vlm_model)
-            logger.info(f"[{asset_type}] {name} VLM selection result: {result}")
+            logger.info(f"[{asset_type}] {name} VLM selection result: {escape_log_text(result, 500)}")
 
             # 解析 JSON 结果
             if result and isinstance(result, list):
@@ -658,7 +659,7 @@ class CharacterDesignerAgent(AgentInterface):
             else:
                 result_text = str(result)
 
-            logger.info(f"[{asset_type}] {name} VLM selection raw response: {result_text[:500]}")
+            logger.info(f"[{asset_type}] {name} VLM selection raw response: {escape_log_text(result_text, 500)}")
 
             # 解析 JSON，提取 best_index
             best_index = 0
@@ -670,7 +671,7 @@ class CharacterDesignerAgent(AgentInterface):
                     json_str = result_text[json_start:json_end]
                     selection_result = json.loads(json_str)
                     best_index = selection_result.get('best_index', 0)
-                    logger.info(f"[{asset_type}] {name} Parsed best_index: {best_index}")
+                    logger.info(f"[{asset_type}] {name} Parsed best_index: {escape_log_text(best_index, 32)}")
             except Exception as e:
                 logger.warning(f"[{asset_type}] {name} JSON parse failed: {e}, using last image")
                 best_index = len(image_paths) - 1
@@ -694,7 +695,7 @@ class CharacterDesignerAgent(AgentInterface):
                 logger.info(f"[{asset_type}] {name} Selected image: {best_path}")
                 return best_path, best_eval
             else:
-                logger.warning(f"[{asset_type}] {name} Invalid best_index: {best_index}, available images: {len(image_paths)}")
+                logger.warning(f"[{asset_type}] {name} Invalid best_index: {escape_log_text(best_index, 32)}, available images: {len(image_paths)}")
 
         except Exception as e:
             logger.warning(f"VLM selection failed: {e}")

@@ -14,6 +14,13 @@ from dataclasses import dataclass
 from fastapi import Depends, HTTPException, Request
 
 from config import settings
+from core.log_context import (
+    extract_session_id,
+    reset_session_context,
+    reset_user_context,
+    set_session_context,
+    set_user_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -43,12 +50,10 @@ class CurrentUser:
         return self.login
 
 
-def _trusted_source(request: Request) -> bool:
+def _trusted_host(host: str) -> bool:
     raw = str(getattr(settings, "USERS_TRUSTED_PROXY_CIDRS", "") or "").strip()
     if not raw:
         return True
-    client = getattr(request, "client", None)
-    host = getattr(client, "host", "") if client else ""
     if not host:
         return False
     try:
@@ -58,6 +63,12 @@ def _trusted_source(request: Request) -> bool:
         logger.warning("Invalid users.trusted_proxy_cidrs rejected: %s", raw)
         return False
     return any(address in network for network in networks)
+
+
+def _trusted_source(request: Request) -> bool:
+    client = getattr(request, "client", None)
+    host = getattr(client, "host", "") if client else ""
+    return _trusted_host(str(host or ""))
 
 
 def is_admin_login(login: str) -> bool:
@@ -84,6 +95,19 @@ async def require_admin(user: CurrentUser = Depends(get_current_user)) -> Curren
     return user
 
 
+def _log_user(raw: str, trusted: bool = True) -> str:
+    """日志归属：single 固定 local；guip 仅信任可信来源的合法登录名。
+
+    与鉴权解耦：非法/不可信身份只影响日志归属（降级为 anonymous），
+    鉴权仍由各路由自行判定。
+    """
+    if str(getattr(settings, "USERS_MODE", "guip")).lower() == "single":
+        return "local"
+    if trusted and raw and raw not in _RESERVED and _LOGIN_RE.fullmatch(raw):
+        return raw
+    return "anonymous"
+
+
 class UserIdentityMiddleware:
     """Pure ASGI middleware: record the declared login, never issue a cookie."""
 
@@ -97,4 +121,13 @@ class UserIdentityMiddleware:
         headers = dict(scope.get("headers") or [])
         raw = headers.get(b"x-user-login-name", b"").decode("latin-1").strip()
         scope.setdefault("state", {})["user_login_name"] = raw
-        await self.app(scope, receive, send)
+        # 日志归属：请求期间有效，子任务/线程创建时继承，退出时复位避免串号。
+        client = scope.get("client") or (None, None)
+        trusted = _trusted_host(str(client[0] or ""))
+        user_token = set_user_context(_log_user(raw, trusted))
+        session_token = set_session_context(extract_session_id(scope.get("path", "")))
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            reset_session_context(session_token)
+            reset_user_context(user_token)

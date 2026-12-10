@@ -26,6 +26,7 @@ from core.h3_modes import (
     resolve_style_key,
 )
 from core.identity import owner_key
+from core.log_context import escape_log_text
 from core.observability import current_call_context
 from core.prompt_source import resolve_effective_prompt
 from core.video_dispatch_runtime import get_dispatch_runtime
@@ -104,11 +105,11 @@ class VideoDirectorAgent(AgentInterface):
                 context=context,
             )
             if not rewrite:
-                logger.info("Doctor skipped video prompt rewrite: %s", diagnosis.get("reason"))
+                logger.info("Doctor skipped video prompt rewrite: %s", escape_log_text(diagnosis.get("reason"), 300))
                 raise
 
             logger.info("Doctor rewrote video prompt: reason_type=%s reason=%s",
-                        diagnosis.get("reason_type"), diagnosis.get("reason"))
+                        diagnosis.get("reason_type"), escape_log_text(diagnosis.get("reason"), 300))
             client.generate_video(prompt=rewrite, model=model, **kwargs)
             return rewrite, diagnosis, rewrite_result
 

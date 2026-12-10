@@ -310,10 +310,12 @@ Docker 下配置与本地结果缓存落在宿主 `./data/`；元数据在 Postg
 | ------------------------------ | --------------------------- | ------------------------------------------------------------------ |
 | `./data/config/config.yaml`  | `/app/config.yaml`        | 配置（API Key、模型、生成参数）                                    |
 | `./data/code/result/`        | `/app/code/result`        | 生成产物：`script/`、`image/`、`video/`、`task/<task_id>/` |
+| `./data/logs/`               | `/app/logs`（后端）/ `/logs`（前端） | 运行日志（按大小轮转）：`backend/backend.log` 后端总日志、`frontend/frontend.log` 浏览器上报日志、`frontend/server.log` 前端服务端 stdout/stderr、`users/<login>.log` 按用户、`sessions/<sid>.log` 按会话 |
 | PostgreSQL（`pgdata` volume） | `postgres:5432` | 会话、产物提交、Pipeline 任务等元数据（DB-only，恢复以 DB 为准） |
 | MinIO（`miniodata` volume） | `minio:9000` | 媒体对象（图片/视频）与预签名访问 |
 
 - **Session ID**：毫秒级时间戳；**Task ID**：`YYYYMMDD_HHMMSS_随机Hash`。
+- 运行日志：后端通过 `QueueHandler` 统一写 stdout 与 `./data/logs`；浏览器端错误/页面访问经 `POST /api/client-logs` 汇总到同一目录，按用户与会话再各写一份。`VC_LOG_DIR` 可改写盘目录，`VC_LOG_FILES=0` 可退回仅 stdout。上报接口按 IP + 用户双维度限流、限体限长，并转义控制字符；与项目既有身份模型一致，`X-User-Login-Name` 是声明式归属非认证，服务应仅部署在可信内网，经反向代理时建议配置 `users.trusted_proxy_cidrs`。
 - Pipeline 产物按任务隔离在 `result/task/<task_id>/`（分段音频 / 视频、故事板 JSON、`final.mp4` 等）；上传的媒体文件经 `/api/upload_media` 落到任务目录后被引用。
 
 ## 测试与校验
