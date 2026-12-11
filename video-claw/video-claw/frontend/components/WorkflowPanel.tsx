@@ -39,7 +39,7 @@ import VideoUserLimitDialog, { type VideoGateReason } from './VideoUserLimitDial
 import HomePage, { type ProjectParams } from './HomePage';
 import { fetchVideoProfiles } from '@/lib/videoPools';
 import { deriveDispatchNotice } from '@/lib/dispatchNotice.mjs';
-import { deriveDownstreamStage, selectResumeStage } from '@/lib/stageProjection.mjs';
+import { clampStageToFrontier, deriveDownstreamStage, deriveFrontierStage, isPendingFrontierOwned, isStageAccessible, resolveBackendCurrentStage, selectResumeStage } from '@/lib/stageProjection.mjs';
 import { evaluateVideoGate } from '@/lib/videoGate.mjs';
 import { buildWorkflowUrl } from '@/lib/workflowUrl.mjs';
 import { useIdentity } from '@/lib/identityGuard';
@@ -385,6 +385,15 @@ export default function WorkflowPanel() {
   const referenceFlag = useReferenceGenerationEnabled();
   const effectiveReferenceMode = referenceFlag.known && !referenceFlag.enabled;
 
+  // 门禁前沿：把后端 current_stage 归一成当前启用阶段里的停点。
+  // 停点为 init/null 或被开关关闭时也要给出确定值，不能 fail-open 到全部阶段。
+  const frontierStage = useMemo(() => deriveFrontierStage({
+    stageOrder,
+    allStageOrder: ALL_stageOrder,
+    currentStage: currentStageFromSession,
+    stageStates,
+  }), [stageOrder, currentStageFromSession, stageStates]);
+
   const visibleStageStates = useMemo(() => {
     const visible: Record<string, StageState> = {};
     for (const stageId of stageOrder) {
@@ -451,6 +460,10 @@ export default function WorkflowPanel() {
   const ownerRef = useRef<SessionToken>({ sid: null, gen: 0 });
   // sessionId 的同步镜像：异步闭包读 state 会拿到旧值，归属判定一律走 ref。
   const sessionRef = useRef<string | null>(null);
+  // “确认并继续”成功后的乐观前沿：后端 /continue 仍把 current_stage 停在刚确认阶段，
+  // 在下一阶段真正启动前，后续 resync/poll 不得用旧停点把刚解锁的阶段重新锁上。
+  // 标记带 sid/gen：A 会话的迟到响应不得写入/清除 B 会话的标记（D9/D11）。
+  const pendingFrontierRef = useRef<{ sid: string | null; gen: number; from: string; to: string } | null>(null);
 
   useEffect(() => {
     autoModeRef.current = autoMode;
@@ -608,6 +621,36 @@ export default function WorkflowPanel() {
     });
   }, [commitStageStates]);
 
+  /**
+   * 后端停点写入的唯一入口：处理“确认并继续”后的乐观前沿。
+   *
+   * /continue 成功后后端 current_stage 仍停在刚确认阶段；在下一阶段真正启动前，
+   * 后续 resync/poll 读到旧停点时必须保留乐观前沿，否则保存选择/产物写入/cast 重解析
+   * 等任意一次重同步都会把刚解锁的下一阶段重新锁死。
+   * 一旦后端停点不再是 from（前移到 to/更远，或回退到更早阶段/重置），以后端为准并清除标记。
+   */
+  const applyBackendCurrentStage = useCallback((
+    token: SessionToken,
+    backendStage: string | null | undefined,
+    force = false,
+  ) => {
+    // 迟到响应不得改当前会话的乐观标记（D9/D11）。
+    if (!owns(token)) return;
+    if (backendStage === undefined) return;
+    const pending = isPendingFrontierOwned(pendingFrontierRef.current, token)
+      ? pendingFrontierRef.current
+      : null;
+    // 清掉不属于当前令牌的残留标记，避免它影响后续判断。
+    if (pendingFrontierRef.current && !pending) pendingFrontierRef.current = null;
+    const resolved = resolveBackendCurrentStage({
+      backendStage,
+      pendingFrontier: force ? null : pending,
+      allStageOrder: ALL_stageOrder,
+    });
+    if (!resolved.keepPending) pendingFrontierRef.current = null;
+    commitSessionView(token, { currentStage: resolved.stage });
+  }, [commitSessionView, owns]);
+
   /** cast 重解析独立轻轮询；不复用阶段 running 判据，迟到响应按会话令牌丢弃。 */
   const pollCastReparse = useCallback(async (token: SessionToken, sid: string) => {
     const key = `${sid}:cast-reparse`;
@@ -664,7 +707,7 @@ export default function WorkflowPanel() {
   const resyncSessionView = useCallback(async (
     token: SessionToken,
     sid: string,
-    opts: { statusMap?: Record<string, string>; refreshArtifacts?: boolean } = {},
+    opts: { statusMap?: Record<string, string>; refreshArtifacts?: boolean; forceCurrentStage?: boolean } = {},
   ) => {
     if (opts.statusMap) commitSessionView(token, { globalStatusMap: opts.statusMap });
     applyStatusMapToStages(token, opts.statusMap);
@@ -676,6 +719,9 @@ export default function WorkflowPanel() {
       setReferenceHealth(snapshot?.reference_stage_health || null);
       const statusMap = snapshot?.status || {};
       commitSessionView(token, { globalStatusMap: statusMap });
+      // 统一经 applyBackendCurrentStage：默认以后端停点为准（剧本结构变更会归位到剧本），
+      // 但“确认并继续”后下一阶段尚未启动时保留乐观前沿，避免任意写入把它重新锁上。
+      applyBackendCurrentStage(token, snapshot?.current_stage, Boolean(opts.forceCurrentStage));
       applyStatusMapToStages(token, statusMap);
       if (!opts.refreshArtifacts) return;
       const artifacts = snapshot?.artifacts || {};
@@ -710,7 +756,7 @@ export default function WorkflowPanel() {
       // 快照取不到不等于保存失败：保留已回写的视图，用户可靠重新进入/刷新纠正
       console.warn('保存后同步阶段视图失败（保存本身已完成）:', error);
     }
-  }, [applyStatusMapToStages, commitSessionView, commitStageStates, owns, stageOrder, stagesReady, syncScriptControl]);
+  }, [applyBackendCurrentStage, applyStatusMapToStages, commitSessionView, commitStageStates, owns, stageOrder, stagesReady, syncScriptControl]);
 
   // cast 重解析完成后，人物/场景产物不会随 scriptControl 一起到达；主动取一次权威快照，
   // 让角色/场景页自动显示新清单，无需用户手动刷新。
@@ -718,7 +764,15 @@ export default function WorkflowPanel() {
     if (!castReparseSettled) return;
     const sid = sessionRef.current;
     if (!sid) return;
-    void resyncSessionView(ownerRef.current, sid, { refreshArtifacts: true });
+    const token = ownerRef.current;
+    const pending = isPendingFrontierOwned(pendingFrontierRef.current, token)
+      ? pendingFrontierRef.current
+      : null;
+    void resyncSessionView(token, sid, {
+      refreshArtifacts: true,
+      // cast 重解析可能由剧本结构变更触发：此时必须接受后端归位到剧本的停点。
+      forceCurrentStage: pending?.from === 'script_generation',
+    });
   }, [castReparseSettled, resyncSessionView]);
 
   /**
@@ -730,10 +784,19 @@ export default function WorkflowPanel() {
     sid: string,
     token: SessionToken,
     statusMap?: Record<string, string>,
-    opts?: { refreshArtifacts?: boolean },
+    opts?: { refreshArtifacts?: boolean; stageId?: string },
   ) => {
     if (!sid || token.sid !== sid || !owns(token)) return;
-    void resyncSessionView(token, sid, { statusMap, ...opts });
+    const pending = isPendingFrontierOwned(pendingFrontierRef.current, token)
+      ? pendingFrontierRef.current
+      : null;
+    void resyncSessionView(token, sid, {
+      statusMap,
+      refreshArtifacts: opts?.refreshArtifacts,
+      // 剧本写入可能触发结构变更并把停点归位到剧本；此时不能保留乐观前沿。
+      forceCurrentStage: opts?.stageId === 'script_generation'
+        && pending?.from === 'script_generation',
+    });
   }, [owns, resyncSessionView]);
 
   /**
@@ -762,6 +825,8 @@ export default function WorkflowPanel() {
     setActiveStage(null);
     setIsRunning(false);
     stoppedRef.current = false;
+    // 会话切换/回首页时清除乐观前沿，避免把上一会话的确认意图带到新会话。
+    pendingFrontierRef.current = null;
     // 载入态必须一并清除：离开会话时，在途的 resume 会因令牌失效静默退出而不清这两个标志，
     // 而渲染优先级是 sessionLoading > showHome，残留会把首页永久顶成"正在载入"。
     setSessionLoading(false);
@@ -795,6 +860,8 @@ export default function WorkflowPanel() {
         syncScriptControl(token, sid, status);
         setReferenceHealth(status.reference_stage_health || null);
         commitSessionView(token, { globalStatusMap: status.status || {} });
+        // 与 resync 同一入口：确认后的乐观前沿不能被尚未启动阶段的旧停点覆盖。
+        applyBackendCurrentStage(token, status.current_stage);
         const done = Object.keys(status.status || {}).filter(k => ["completed", "session_completed"].includes(status.status[k]));
         // 轮询收尾同样走 mapStageStatus：reconfirm/未知值不得被写成 pending（按钮消失）或当成执行中
         const rawStageStatus = status.status?.[stageId] || 'idle';
@@ -912,7 +979,7 @@ export default function WorkflowPanel() {
       commitStageState(token, stageId, { syncState: 'timed_out' });
     }
     pollRef.current.delete(key);
-  }, [commitSessionView, commitStageState, currentToken, owns, syncScriptControl]);
+  }, [applyBackendCurrentStage, commitSessionView, commitStageState, currentToken, owns, syncScriptControl]);
 
   /**
    * 执行流中断后的补偿（design D4）：以 `/status` 为准对齐阶段状态与产物；
@@ -924,6 +991,7 @@ export default function WorkflowPanel() {
       if (!owns(token)) return;
       syncScriptControl(token, sid, status);
       commitSessionView(token, { globalStatusMap: status.status || {} });
+      applyBackendCurrentStage(token, status.current_stage);
       const raw = status.status?.[stageId] || 'idle';
       const mapped = mapStageStatus(raw);
       let artifact: unknown = null;
@@ -943,7 +1011,7 @@ export default function WorkflowPanel() {
     } catch {
       // 后端不可达：保留现状，由用户刷新恢复
     }
-  }, [commitSessionView, commitStageState, owns, pollForCompletion, syncScriptControl]);
+  }, [applyBackendCurrentStage, commitSessionView, commitStageState, owns, pollForCompletion, syncScriptControl]);
 
   // ── 恢复历史项目 ──
   const handleResumeProject = async (sid: string, targetStage: string | null = null) => {
@@ -954,16 +1022,23 @@ export default function WorkflowPanel() {
     // MUST NOT 在失败态下走早退：否则"载入失败 → 重试"会被当成同会话导航而跳过取数（design D5/D7 的交叉点）。
     if (sid === sessionRef.current && !sessionLoadError) {
       const runningStage = stageOrder.find(s => stageStates[s]?.status === 'running');
-      // 停止点以 URL target 与后端 current_stage 为准：不能用第一个 waiting 阶段，
+      // 停止点以 URL target 与归一后的停点为准：不能用第一个 waiting 阶段，
       // 否则下游因占位条目尚未执行而 waiting 时会误跳到 video_generation。
       const lastCompleted = [...stageOrder].reverse().find(s => stageStates[s]?.status === 'completed');
       let stage = selectResumeStage({
         targetStage,
-        currentStage: currentStageFromSession,
+        currentStage: frontierStage,
         runningStage,
         lastCompleted,
         stageOrder: ALL_stageOrder,
       }) || stageOrder[0];
+      // URL target 可能是尚未解锁的下游阶段（刷新前点进去过）：回落当前停点，
+      // 不能让深链绕过“确认并继续”。
+      stage = clampStageToFrontier({
+        stage,
+        currentStage: frontierStage,
+        stageOrder,
+      }) || stage;
       if (stage === 'video_generation' && !(await checkVideoGate(sid))) {
         stage = videoFallbackStage();
       }
@@ -1106,11 +1181,26 @@ export default function WorkflowPanel() {
         });
       }
 
+      // 恢复完成后的权威前沿：用刚构建的 newStates 推导，不能读可能还是空的本地 stageStates。
+      // current_stage 为 init/null 时，这里会落到运行阶段/最早未完成阶段，避免 fail-open。
+      const resolvedFrontier = deriveFrontierStage({
+        stageOrder,
+        allStageOrder: ALL_stageOrder,
+        currentStage: knownCurrentStage,
+        stageStates: newStates,
+      });
+
       // 确定要显示的阶段（优先使用 URL 中的目标阶段；current_stage 已过滤内部键）
       let finalStage = targetStage;
       if (!finalStage) {
-        finalStage = knownCurrentStage || (completedStages.length > 0 ? completedStages[completedStages.length - 1] : stageOrder[0]);
+        finalStage = resolvedFrontier || (completedStages.length > 0 ? completedStages[completedStages.length - 1] : stageOrder[0]);
       }
+      // 停点之后的阶段尚未解锁：深链/刷新不得直接落到下游空面板。
+      finalStage = clampStageToFrontier({
+        stage: finalStage,
+        currentStage: resolvedFrontier,
+        stageOrder,
+      }) || finalStage;
       if (finalStage === 'video_generation' && !(await checkVideoGate(sid))) {
         finalStage = videoFallbackStage();
       }
@@ -1149,6 +1239,34 @@ export default function WorkflowPanel() {
   };
 
   // ── 返回首页 ──
+  const stageDisplayName = (stage: string | null | undefined) =>
+    STAGES.find(item => item.id === stage)?.name || stage || '';
+
+  /**
+   * 阶段门禁：frontierStage 是用户已确认到达的停点，其后的阶段必须等当前阶段
+   * 点「确认并继续」后才解锁。停点为 init/null 或停在被关闭阶段时由
+   * deriveFrontierStage 归一，不再 fail-open。
+   */
+  const isStageLocked = (stage: string) => stageOrder.includes(stage) && !isStageAccessible({
+    stageOrder,
+    stage,
+    currentStage: frontierStage,
+  });
+
+  /** 按停点阶段的真实状态给出可执行提示，避免运行中让用户去点 disabled 的确认按钮。 */
+  const frontierLockHint = () => {
+    const name = stageDisplayName(frontierStage);
+    const status = frontierStage ? stageStates[frontierStage]?.status : null;
+    if (status === 'running') return `请等待「${name}」阶段执行完成`;
+    if (status === 'pending') return `请先完成「${name}」阶段`;
+    if (status === 'error' || status === 'stopped') return `请先处理「${name}」阶段的失败或停止状态`;
+    return `请先在「${name}」阶段点击「确认并继续」`;
+  };
+
+  const notifyStageLocked = (stage: string) => {
+    setOperationNotice(`${frontierLockHint()}，再进入「${stageDisplayName(stage)}」阶段。`);
+  };
+
   // 处理阶段点击，更新 URL
   const applyStageNavigation = (stage: string) => {
     setActiveStage(stage);
@@ -1161,6 +1279,19 @@ export default function WorkflowPanel() {
   };
 
   const handleStageClick = (stage: string) => {
+    // 载入中/阶段列表未就绪时顶栏也可能被点到：统一拦住，避免 loading 窗口绕过门禁。
+    if (sessionLoading) {
+      setOperationNotice('会话正在载入，请稍候…');
+      return;
+    }
+    if (!stagesReady) {
+      setOperationNotice('阶段列表加载中，请稍候…');
+      return;
+    }
+    if (isStageLocked(stage)) {
+      notifyStageLocked(stage);
+      return;
+    }
     if (stage === 'video_generation') {
       void (async () => {
         if (await checkVideoGate(sessionRef.current)) applyStageNavigation(stage);
@@ -1398,7 +1529,9 @@ export default function WorkflowPanel() {
       throw new Error('video_users_full');
     }
     commitStageState(token, stageId, { status: 'running', progress: 0, progressMessage: '启动中...', error: null, lastRun: null, missingInputs: null });
-    commitSessionView(token, { activeStage: stageId });
+    // 后端在 _begin_stage 同步把 current_stage 指向本阶段；前端门禁前沿必须一起前进，
+    // 否则本轮执行期间后续阶段仍会被旧停点挡住。
+    commitSessionView(token, { activeStage: stageId, currentStage: stageId });
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -1750,6 +1883,11 @@ export default function WorkflowPanel() {
       setOperationNotice('阶段列表加载中，请稍后再确认继续。');
       return;
     }
+    // 门禁兜底：只允许确认停点及之前的阶段，避免深链/旧界面绕过解锁顺序。
+    if (isStageLocked(stageId)) {
+      notifyStageLocked(stageId);
+      return;
+    }
     // 手动模式推进剧本前展示站内确认弹窗；第二次进入才真正启动执行链。
     if (stageId === 'script_generation' && !autoModeRef.current && !scriptConfirmed) {
       setScriptConfirmStage(stageId);
@@ -1767,6 +1905,8 @@ export default function WorkflowPanel() {
       // 确认作用于当前查看的阶段（openspec: script-manual-edit-resync）：
       // 剧本变更会把 current_stage 归位到剧本，从其它阶段点确认时不能被它误伤
       const result = await continueWorkflow(sessionId, stageId, options);
+      // await 期间可能已切走会话：迟到响应不得写当前会话的视图或乐观标记。
+      if (!owns(token)) return;
       // 后端拒绝继续（阶段还在执行、或状态不允许）时不得本地谎报“已确认”，也不得接着跑后续阶段
       if (result.status !== 'ready' && result.status !== 'completed') {
         const message = result.message || result.openclaw || '当前状态不允许继续，请检查会话状态。';
@@ -1778,12 +1918,20 @@ export default function WorkflowPanel() {
       }
       commitStageState(token, stageId, { status: 'completed', reconfirm: false, progressMessage: '已确认', error: null });
 
+      // 乐观前沿标记：/continue 成功后后端仍停在刚确认阶段；下一阶段真正启动前，
+      // 任何 resync/poll 都不得用旧停点把它重新锁上（保存选择/产物写入/cast 重解析等）。
+      pendingFrontierRef.current = result.next_stage && stageOrder.includes(result.next_stage)
+        ? { sid: token.sid, gen: token.gen, from: stageId, to: result.next_stage }
+        : null;
       // 更新顶栏状态，并把 /continue 返回的状态表回写到所有阶段（不再只写 globalStatusMap）
       commitSessionView(token, {
         completedStages: prev => [...prev, stageId],
         currentStage: result.next_stage ?? undefined,
       });
-      await resyncSessionView(token, sessionId, { statusMap: result.status_map, refreshArtifacts: true });
+      await resyncSessionView(token, sessionId, {
+        statusMap: result.status_map,
+        refreshArtifacts: true,
+      });
 
       if (result.next_stage) {
         const firstNextStage = result.next_stage;
@@ -1982,6 +2130,9 @@ export default function WorkflowPanel() {
       setOperationNotice('阶段列表加载中，请稍后再试。');
       return;
     }
+    // 注意：这里不能加 isStageLocked 门禁。剧本页的“重跑第 N 集分镜”会以 storyboard
+    // 调用本函数，而当前停点可能仍在剧本；后端 _begin_stage 会把停点推进到 storyboard，
+    // 前端随后同步前移。一刀切门禁会挡住这个合法入口。
     // 条目级重试/修订同样是一条新执行链：清除历史停止标记，避免 runStage 首行直接 Stopped。
     stoppedRef.current = false;
     // 介入同样是一条执行链的起点：链内写入均用本令牌（design D9）
@@ -2031,6 +2182,9 @@ export default function WorkflowPanel() {
         : undefined;
     if (!isBackgroundItemRegeneration) {
       setIsRunning(true);
+      // 非后台介入会启动本阶段执行，后端 current_stage 同步指向本阶段；
+      // 前端停点必须一起前进，否则本阶段之后的下游会在执行期间被误锁。
+      commitSessionView(token, { currentStage: stageId });
       commitStageState(token, stageId, { status: 'running', progress: 0, progressMessage: '处理中...', lastRun: null, missingInputs: null, ...(artifactPatch ? { artifact: artifactPatch } : {}) });
     } else if (artifactPatch) {
       commitStageState(token, stageId, { artifact: artifactPatch });
@@ -2146,7 +2300,12 @@ export default function WorkflowPanel() {
               (stageId === 'storyboard' && Array.isArray(modifications.regenerate_episodes))
               || scriptStructureChanged
             ) {
-              await resyncSessionView(token, sessionId, { statusMap, refreshArtifacts: true });
+              await resyncSessionView(token, sessionId, {
+                statusMap,
+                refreshArtifacts: true,
+                // 剧本结构变更会归位停点，必须接受后端值；分镜重跑则让后端前移自然清除标记。
+                forceCurrentStage: scriptStructureChanged,
+              });
             }
           }
         } else if (event.type === 'error') {
@@ -2269,7 +2428,15 @@ export default function WorkflowPanel() {
 
       // 服务端持久化：响应携带的状态表已含本次写入后的重算结果，按它回写而不是本地写死 completed
       const saved = await saveSelections(sessionId, stageId, patch);
-      await resyncSessionView(token, sessionId, { statusMap: saved?.status_map });
+      const pending = isPendingFrontierOwned(pendingFrontierRef.current, token)
+        ? pendingFrontierRef.current
+        : null;
+      await resyncSessionView(token, sessionId, {
+        statusMap: saved?.status_map,
+        // 剧本保存可能触发结构变更并归位停点；其它阶段保存选择必须保留乐观前沿。
+        forceCurrentStage: stageId === 'script_generation'
+          && pending?.from === 'script_generation',
+      });
 
       // 如果是分镜阶段保存，刷新分镜与参考图阶段的 artifact
       console.log('[handleSaveSelections] stageId:', stageId, 'patch:', patch);
@@ -2356,6 +2523,10 @@ export default function WorkflowPanel() {
       setOperationNotice('阶段列表加载中，请稍后再试。');
       return;
     }
+    if (isStageLocked(stageId)) {
+      notifyStageLocked(stageId);
+      return;
+    }
     if (stageId === 'video_generation' && !(await checkVideoGate(sessionId))) return;
     const token = currentToken();
     stoppedRef.current = false;
@@ -2432,6 +2603,10 @@ export default function WorkflowPanel() {
     if (!sessionId || chainRunningRef.current) return;
     if (!stagesReady) {
       setOperationNotice('阶段列表加载中，请稍后再试。');
+      return;
+    }
+    if (isStageLocked(stageId)) {
+      notifyStageLocked(stageId);
       return;
     }
     if (stageId === 'video_generation' && !(await checkVideoGate(sessionId))) return;
@@ -2609,6 +2784,22 @@ export default function WorkflowPanel() {
     }
   }
 
+  // 停点之后的阶段在顶栏置灰且不可点击：视觉门禁与 handleStageClick 使用同一判据。
+  // 载入中/阶段列表未就绪时也统一置灰，避免 loading 窗口点进下游。
+  const lockedStages: Record<string, boolean> = {};
+  for (const s of stageOrder) {
+    lockedStages[s] = sessionLoading || !stagesReady || !isStageAccessible({
+      stageOrder,
+      stage: s,
+      currentStage: frontierStage,
+    });
+  }
+  const lockedStageTitle = sessionLoading
+    ? '会话正在载入，请稍候…'
+    : !stagesReady
+      ? '阶段列表加载中，请稍候…'
+      : `${frontierLockHint()}后再进入本阶段`;
+
   // ── 计算项目状态 ──
   // 后端阶段状态: pending, running, waiting, completed, stopped, error
   // 前端 StageStatus: pending, running, waiting, completed, error
@@ -2641,6 +2832,35 @@ export default function WorkflowPanel() {
       }
       return <StageDisabledNotice stageId={activeStage} />;
     }
+    // 停点之后的阶段不渲染内容：即使 URL/旧界面把 activeStage 指到下游，
+    // 也只显示解锁提示，避免空产物面板与可执行的“继续生成”误导用户。
+    if (isStageLocked(activeStage)) {
+      const currentName = stageDisplayName(frontierStage);
+      return (
+        <div className="m-4 rounded-2xl border border-amber-200 bg-amber-50 p-4">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0 text-amber-500" />
+            <div className="space-y-2 text-xs text-amber-700">
+              <p className="font-medium">本阶段尚未解锁</p>
+              <p>
+                {frontierLockHint()}，再进入「{stageDisplayName(activeStage)}」阶段。
+              </p>
+              {frontierStage && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (frontierStage) setActiveStage(frontierStage);
+                  }}
+                  className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-amber-700"
+                >
+                  返回{currentName}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      );
+    }
     const Component = STAGE_COMPONENTS[activeStage];
     if (!Component) return null;
 
@@ -2648,18 +2868,18 @@ export default function WorkflowPanel() {
     // 失败阶段的缺失清单投影到来源/消费阶段的条目卡片（标红 + 前往处理）
     const flaggedByStage = flagsFromMissingInputs(stageStates);
 
-    // 判断后续阶段是否已执行过：如有，则隐藏"确认并继续"
-    const idx = stageOrder.indexOf(activeStage);
     // 后续阶段「真正执行过」才隐藏「确认并继续」；waiting/stopped 为可重做的中间态
     // （如后端暂停/手动停止保留的现场），不应使当前阶段的确认按钮消失。
-    const hasSubsequentExecution = stageOrder.slice(idx + 1).some(s => {
-      const st = stageStates[s]?.status;
-      return Boolean(st) && st !== 'pending' && st !== 'waiting' && st !== 'stopped';
+    // 停点之后的阶段尚未被用户确认进入：即使残留 completed/error（如上一轮旧产物），
+    // 也不得算作已推进，否则分镜执行中刷新会把「确认并继续」误隐藏。
+    const downstreamStage = deriveDownstreamStage({
+      stageOrder,
+      activeStage,
+      stageStates,
+      currentStage: frontierStage,
     });
+    const hasSubsequentExecution = Boolean(downstreamStage);
     const showConfirm = !hasSubsequentExecution;
-
-    // 后续阶段横幅与 showConfirm 同一口径：pending/waiting/stopped 不算已执行。
-    const downstreamStage = deriveDownstreamStage({ stageOrder, activeStage, stageStates });
 
     // 计算是否有待生成的项（角色/场景、参考图、视频阶段）；失败条目（含历史版本）也视为待处理，允许阶段级重跑
     // reference 模式下参考图阶段不产出分镜图：该阶段的“待生成”恒为 false，
@@ -2774,7 +2994,7 @@ export default function WorkflowPanel() {
         scriptSource={projectParams?.script_source}
         storyboardReconfirm={Boolean(stageStates['storyboard']?.reconfirm)}
         onUpdateArtifact={patch => handleUpdateArtifact(activeStage, patch)}
-        onArtifactMutated={(map, opts) => resyncAfterWrite(sessionId || '', viewToken, map, opts)}
+        onArtifactMutated={(map, opts) => resyncAfterWrite(sessionId || '', viewToken, map, { ...opts, stageId: activeStage })}
         onSaveSelections={selections => handleSaveSelections(activeStage, selections)}
         staleStoryboardEpisodes={stageStates['storyboard']?.staleEpisodes}
         staleFinalVideos={Boolean(stageStates['post_production']?.stale)}
@@ -2844,6 +3064,8 @@ export default function WorkflowPanel() {
       <TopBar
         activeStage={activeStage}
         stageStatuses={stageStatuses}
+        lockedStages={lockedStages}
+        lockedStageTitle={lockedStageTitle}
         onStageClick={handleStageClick}
         onHomeClick={handleGoHome}
         hasSession={sessionId !== null}

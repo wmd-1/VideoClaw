@@ -158,6 +158,10 @@ interface TopBarProps {
   /** null = 首页 */
   activeStage: string | null;
   stageStatuses: Record<string, StageStatus>;
+  /** 尚未解锁的阶段（前置阶段未确认继续）：置灰且不可点击 */
+  lockedStages?: Record<string, boolean>;
+  /** 未解锁阶段的悬停提示（按当前阶段状态区分运行中/等待确认） */
+  lockedStageTitle?: string;
   onStageClick: (stageId: string) => void;
   onHomeClick: () => void;
   /** 是否处于工作流中（有 sessionId） */
@@ -664,6 +668,8 @@ function ModelSelector({
 export default function TopBar({
   activeStage,
   stageStatuses,
+  lockedStages = {},
+  lockedStageTitle = '',
   onStageClick,
   onHomeClick,
   hasSession,
@@ -728,6 +734,7 @@ export default function TopBar({
           {visibleStages.map((stage, idx) => {
             const status = stageStatuses[stage.id] || 'pending';
             const isActive = activeStage === stage.id;
+            const locked = Boolean(lockedStages[stage.id]);
 
             return (
               <React.Fragment key={stage.id}>
@@ -743,18 +750,22 @@ export default function TopBar({
                 )}
                 <button
                   onClick={() => onStageClick(stage.id)}
+                  disabled={locked}
+                  title={locked ? (lockedStageTitle || '请先完成上一阶段并点击「确认并继续」') : undefined}
                   className={clsx(
                     'flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all whitespace-nowrap flex-shrink-0',
-                    isActive
-                      ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-200'
-                      : status === 'completed'
-                        ? 'text-green-700 hover:bg-green-50'
-                        : status === 'error'
-                          ? 'text-red-600 hover:bg-red-50'
-                          : 'text-gray-500 hover:bg-gray-50'
+                    locked
+                      ? 'text-gray-300 cursor-not-allowed'
+                      : isActive
+                        ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-200'
+                        : status === 'completed'
+                          ? 'text-green-700 hover:bg-green-50'
+                          : status === 'error'
+                            ? 'text-red-600 hover:bg-red-50'
+                            : 'text-gray-500 hover:bg-gray-50'
                   )}
                 >
-                  {getStageIcon(status, isActive)}
+                  {locked ? <Circle className="w-4 h-4 text-gray-300" /> : getStageIcon(status, isActive)}
                   <span>{stage.shortName}</span>
                 </button>
               </React.Fragment>
