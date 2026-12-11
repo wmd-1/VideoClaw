@@ -97,10 +97,10 @@ def test_ingest_client_logs_writes_frontend_and_context_files(tmp_path, monkeypa
         logging_config._listener = None
 
     assert result == {"accepted": 2}
-    frontend_text = (tmp_path / "frontend" / "frontend.log").read_text(encoding="utf-8")
-    backend_text = (tmp_path / "backend" / "backend.log").read_text(encoding="utf-8")
-    user_text = (tmp_path / "users" / "alice.log").read_text(encoding="utf-8")
-    session_text = (tmp_path / "sessions" / "1793.log").read_text(encoding="utf-8")
+    frontend_text = (tmp_path / "frontend" / f"frontend-{logging_config._RUN_STAMP}.log").read_text(encoding="utf-8")
+    backend_text = (tmp_path / "backend" / f"backend-{logging_config._RUN_STAMP}.log").read_text(encoding="utf-8")
+    user_text = (tmp_path / "users" / f"alice-{logging_config._RUN_STAMP}.log").read_text(encoding="utf-8")
+    session_text = (tmp_path / "sessions" / f"1793-{logging_config._RUN_STAMP}.log").read_text(encoding="utf-8")
 
     assert "[js_error] boom" in frontend_text
     assert "[page_view] viewed" in frontend_text
@@ -141,7 +141,7 @@ def test_ingest_client_logs_escapes_multiline_and_ansi_injection(tmp_path, monke
         logging_config._listener = None
 
     assert result == {"accepted": 1}
-    frontend_lines = (tmp_path / "frontend" / "frontend.log").read_text(encoding="utf-8").splitlines()
+    frontend_lines = (tmp_path / "frontend" / f"frontend-{logging_config._RUN_STAMP}.log").read_text(encoding="utf-8").splitlines()
     injected = [line for line in frontend_lines if "forged" in line]
     assert len(injected) == 1
     # 换行与 ANSI 必须转义成可见字符，且伪造内容不能顶替行首的真实归属列

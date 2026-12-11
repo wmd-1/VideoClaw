@@ -86,10 +86,12 @@ services:
       # Persistent generated artifacts + session/task state.
       - ./data/code:/app/code
       # 日志落宿主机 data/logs（与 data/minio 同级，迁移时随 data 一起拷贝）：
-      #   backend/backend.log  后端总日志（轮转）
-      #   frontend/frontend.log 浏览器上报日志（经 /api/client-logs 写入）
-      #   users/<login>.log    按用户（后端 + 前端）
-      #   sessions/<sid>.log   按会话
+      #   文件名带本次部署时间后缀 <stamp>，新旧部署并存（旧文件不覆盖、不清理）：
+      #   backend/backend-<stamp>.log   后端总日志（轮转）
+      #   frontend/frontend-<stamp>.log 浏览器上报日志（经 /api/client-logs 写入）
+      #   frontend/server-<stamp>.log   前端 Next.js 服务端 stdout/stderr（runner 写入）
+      #   users/<login>-<stamp>.log     按用户（后端 + 前端）
+      #   sessions/<sid>-<stamp>.log    按会话
       - ./data/logs:/app/logs
       # 入口脚本（只读挂载：调整启动行为无需重建镜像；容器重建后生效）
       - ./docker-entrypoint.sh:/app/docker-entrypoint.sh:ro
@@ -140,7 +142,7 @@ services:
     # 日志目录由 compose 以 root 创建，镜像默认用户 nextjs(uid 100) 无法写入；
     # 仅为本服务放开 root（standalone 产物只读运行，不改镜像）。
     user: "0:0"
-    # 入口包装：转发 Next.js stdout 给 docker logs，并落盘 /logs/server.log（按大小轮转）。
+    # 入口包装：转发 Next.js stdout 给 docker logs，并落盘 /logs/server-<stamp>.log（按大小轮转）。
     command: ["node", "/opt/frontend-log-runner.cjs"]
     environment:
       # Next.js standalone bakes the rewrite (proxy) targets into the build

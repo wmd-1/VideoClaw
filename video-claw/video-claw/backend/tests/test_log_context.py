@@ -3,11 +3,25 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 
 from api import logging_config
 from config import settings
 from core import log_context
 from core.identity import UserIdentityMiddleware
+
+
+def test_run_stamp_default_has_millis(monkeypatch):
+    monkeypatch.delenv("VC_LOG_RUN_STAMP", raising=False)
+    stamp = logging_config._resolve_run_stamp()
+    # 含毫秒：避免同秒重启复用同一日志文件
+    assert re.fullmatch(r"\d{8}-\d{6}\d{3}", stamp)
+
+
+def test_run_stamp_env_is_sanitized(monkeypatch):
+    monkeypatch.setenv("VC_LOG_RUN_STAMP", "../evil stamp")
+    stamp = logging_config._resolve_run_stamp()
+    assert stamp and "/" not in stamp and stamp not in {".", ".."}
 
 
 def test_extract_session_id_from_paths():
@@ -172,10 +186,10 @@ def test_setup_concurrent_logging_splits_channels_and_context(tmp_path, monkeypa
         _restore_root(snapshot)
         logging_config._listener = None
 
-    backend_text = (tmp_path / "backend" / "backend.log").read_text(encoding="utf-8")
-    frontend_text = (tmp_path / "frontend" / "frontend.log").read_text(encoding="utf-8")
-    user_text = (tmp_path / "users" / "alice.log").read_text(encoding="utf-8")
-    session_text = (tmp_path / "sessions" / "1793926098828.log").read_text(encoding="utf-8")
+    backend_text = (tmp_path / "backend" / f"backend-{logging_config._RUN_STAMP}.log").read_text(encoding="utf-8")
+    frontend_text = (tmp_path / "frontend" / f"frontend-{logging_config._RUN_STAMP}.log").read_text(encoding="utf-8")
+    user_text = (tmp_path / "users" / f"alice-{logging_config._RUN_STAMP}.log").read_text(encoding="utf-8")
+    session_text = (tmp_path / "sessions" / f"1793926098828-{logging_config._RUN_STAMP}.log").read_text(encoding="utf-8")
 
     assert "backend-entry" in backend_text and "frontend-entry" not in backend_text
     assert "frontend-entry" in frontend_text and "backend-entry" not in frontend_text

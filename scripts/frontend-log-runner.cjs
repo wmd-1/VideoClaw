@@ -9,6 +9,8 @@
  * 环境变量：
  *   VC_FRONTEND_LOG_DIR        日志目录（默认 /logs）
  *   VC_FRONTEND_LOG_MAX_BYTES  单文件轮转阈值（默认 32MB，.1/.2/.3 备份）
+ *   VC_FRONTEND_LOG_STAMP      日志文件名时间后缀（默认容器启动本地时间含毫秒；
+ *                             注入值白名单清洗并限长 64 字符，测试可注入）
  *   VC_FRONTEND_LOG_UID/GID    Next 子进程降权后的用户（默认 100/101，即镜像内 nextjs）
  *   VC_FRONTEND_SERVER_JS      入口脚本（默认 /app/server.js，测试可注入）
  *   VC_FRONTEND_SERVER_CWD     子进程工作目录（默认 /app，测试可注入）
@@ -29,7 +31,30 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const LOG_DIR = process.env.VC_FRONTEND_LOG_DIR || "/logs";
-const LOG_FILE = path.join(LOG_DIR, "server.log");
+
+function resolveStamp() {
+  const raw = String(process.env.VC_FRONTEND_LOG_STAMP || "").trim();
+  if (raw) {
+    // 与后端清洗规则对齐：非法字符折叠、去首尾点、限长 64，空值回退 run
+    const safe = raw
+      .replace(/[^A-Za-z0-9_.-]+/g, "_")
+      .replace(/^\.+/, "")
+      .replace(/\.+$/, "")
+      .slice(0, 64);
+    return safe || "run";
+  }
+  const now = new Date();
+  const pad = (value) => String(value).padStart(2, "0");
+  const date = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`;
+  const time = `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const millis = String(now.getMilliseconds()).padStart(3, "0");
+  // 含毫秒：避免同秒重启复用同一文件而混写
+  return `${date}-${time}${millis}`;
+}
+
+// 文件名带本次部署（容器启动）时间后缀，与历史部署日志共存
+const STAMP = resolveStamp();
+const LOG_FILE = path.join(LOG_DIR, `server-${STAMP}.log`);
 const SERVER_JS = process.env.VC_FRONTEND_SERVER_JS || path.join("/app", "server.js");
 const SERVER_CWD = process.env.VC_FRONTEND_SERVER_CWD || "/app";
 const DEFAULT_MAX_BYTES = 32 * 1024 * 1024;

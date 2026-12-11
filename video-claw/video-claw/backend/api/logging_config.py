@@ -4,14 +4,16 @@
 `./data/logs:/app/logs`）；`VC_LOG_FILES=0` 可关闭文件输出（仅 stdout）。
 目录不可创建时自动退回仅 stdout，不影响主流程。
 
-文件布局：
-- backend/backend.log   后端总日志（轮转 50MB × 5）
-- frontend/frontend.log 浏览器上报日志（经 /api/client-logs 写入，轮转 50MB × 5）
-- users/<login>.log     按用户（后端 + 前端，轮转 20MB × 3）
-- sessions/<sid>.log    按会话（轮转 20MB × 3）
+文件布局（`<stamp>` 为本次部署后缀，默认进程启动本地时间
+`YYYYmmdd-HHMMSSmmm`（含毫秒），可用 `VC_LOG_RUN_STAMP` 覆盖；每次
+重新部署生成新文件，旧部署日志保留）：
+- backend/backend-<stamp>.log   后端总日志（轮转 50MB × 5）
+- frontend/frontend-<stamp>.log 浏览器上报日志（经 /api/client-logs 写入，轮转 50MB × 5）
+- users/<login>-<stamp>.log     按用户（后端 + 前端，轮转 20MB × 3）
+- sessions/<sid>-<stamp>.log    按会话（轮转 20MB × 3）
 
 前端 Next.js 服务端自身 stdout/stderr 的落盘由容器入口包装脚本完成
-（scripts/frontend-log-runner.cjs -> frontend/server.log），不经过本模块。
+（scripts/frontend-log-runner.cjs -> frontend/server-<stamp>.log），不经过本模块。
 """
 import atexit
 import hashlib
@@ -20,6 +22,7 @@ import os
 import queue
 import sys
 import threading
+import time
 from collections import OrderedDict
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from pathlib import Path
@@ -35,6 +38,24 @@ from core.log_context import (
 _listener = None
 _queue_handler = None
 _atexit_registered = False
+
+
+def _resolve_run_stamp() -> str:
+    """本次部署（进程启动）的日志文件名后缀。
+
+    VC_LOG_RUN_STAMP 可显式指定（测试/运维，白名单清洗并截断）；否则取
+    进程启动时的本地时间 `YYYYmmdd-HHMMSSmmm`（含毫秒，避免同秒重启
+    复用同名文件）。同一进程内不变，每次重新部署生成新后缀。
+    """
+    raw = str(os.environ.get("VC_LOG_RUN_STAMP", "")).strip()
+    if raw:
+        return sanitize_log_component(raw, "run")
+    now = time.time()
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+    return f"{stamp}{int(now * 1000) % 1000:03d}"
+
+
+_RUN_STAMP = _resolve_run_stamp()
 
 _CONSOLE_FORMAT = "%(asctime)s | %(level_icon)s %(levelname)-7s | %(name)s:%(lineno)d | %(message)s"
 _FILE_FORMAT = (
@@ -151,24 +172,30 @@ class ContextFileHandler(logging.Handler):
 
     由 QueueListener 单线程驱动，但 handler 也可能被独立挂载，故内部加锁。
     打开的文件句柄做 LRU 淘汰（超过上限关闭最久未用的）；单文件按大小
-    轮转（.1/.2/...），避免长时间运行后无限膨胀。
+    轮转（.1/.2/...），避免长时间运行后无限膨胀。stamp 为本次部署标识，
+    非空时附在文件名尾部（users/alice-<stamp>.log），区分每次重新部署。
     """
 
     def __init__(
         self,
         base_dir: Path,
         *,
+        stamp: str = "",
         max_bytes: int = _CONTEXT_FILE_MAX_BYTES,
         backup_count: int = _CONTEXT_FILE_BACKUPS,
         max_open_files: int = _CONTEXT_MAX_OPEN_FILES,
     ):
         super().__init__()
         self.base_dir = Path(base_dir)
+        self.stamp = sanitize_log_component(stamp, "") if stamp else ""
         self.max_bytes = max_bytes
         self.backup_count = backup_count
         self.max_open_files = max_open_files
         self._files: "OrderedDict[Path, Tuple[object, int]]" = OrderedDict()
         self._lock = threading.Lock()
+
+    def _suffix(self) -> str:
+        return f"-{self.stamp}" if self.stamp else ""
 
     def _open(self, path: Path) -> Tuple[object, int]:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -232,11 +259,12 @@ class ContextFileHandler(logging.Handler):
             line = self.format(record) + "\n"
             user = self._component(getattr(record, "user_login", ""))
             session = self._component(getattr(record, "session_id", ""))
+            suffix = self._suffix()
             # 无请求归属(startup/cron)只进总日志，不落 system 假用户文件
             if user and user != "system":
-                self._write(self.base_dir / "users" / f"{user}.log", line)
+                self._write(self.base_dir / "users" / f"{user}{suffix}.log", line)
             if session and session != "-":
-                self._write(self.base_dir / "sessions" / f"{session}.log", line)
+                self._write(self.base_dir / "sessions" / f"{session}{suffix}.log", line)
         except Exception:  # noqa: BLE001 - 日志落盘失败不得影响业务
             self.handleError(record)
 
@@ -273,8 +301,9 @@ def _build_file_handlers(log_dir: Path, level: int):
     formatter = AIGCFormatter(_FILE_FORMAT, datefmt="%Y-%m-%d %H:%M:%S")
     context_filter = LogContextFilter()
     handlers = []
+    stamp = _RUN_STAMP
 
-    backend_path = log_dir / "backend" / "backend.log"
+    backend_path = log_dir / "backend" / f"backend-{stamp}.log"
     backend_path.parent.mkdir(parents=True, exist_ok=True)
     backend_handler = RotatingFileHandler(
         backend_path, maxBytes=_FILE_MAX_BYTES, backupCount=_FILE_BACKUPS, encoding="utf-8"
@@ -285,7 +314,7 @@ def _build_file_handlers(log_dir: Path, level: int):
     backend_handler.addFilter(ChannelFilter("backend"))
     handlers.append(backend_handler)
 
-    frontend_path = log_dir / "frontend" / "frontend.log"
+    frontend_path = log_dir / "frontend" / f"frontend-{stamp}.log"
     frontend_path.parent.mkdir(parents=True, exist_ok=True)
     frontend_handler = RotatingFileHandler(
         frontend_path, maxBytes=_FILE_MAX_BYTES, backupCount=_FILE_BACKUPS, encoding="utf-8"
@@ -296,7 +325,7 @@ def _build_file_handlers(log_dir: Path, level: int):
     frontend_handler.addFilter(ChannelFilter("frontend"))
     handlers.append(frontend_handler)
 
-    context_handler = ContextFileHandler(log_dir)
+    context_handler = ContextFileHandler(log_dir, stamp=stamp)
     context_handler.setLevel(level)
     context_handler.setFormatter(formatter)
     context_handler.addFilter(context_filter)
@@ -380,7 +409,7 @@ def setup_concurrent_logging():
     _listener = listener
     _queue_handler = queue_handler
     if log_dir is not None:
-        logging.getLogger(__name__).info("file logging enabled: %s", log_dir)
+        logging.getLogger(__name__).info("file logging enabled: %s (run stamp %s)", log_dir, _RUN_STAMP)
     if not _atexit_registered:
         atexit.register(stop_concurrent_logging)
         _atexit_registered = True
