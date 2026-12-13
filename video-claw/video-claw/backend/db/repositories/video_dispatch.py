@@ -921,6 +921,25 @@ class VideoDispatchRepo:
                 )
                 return list(cur.fetchall())
 
+    def inflight_item_ids(self, *, owner: str, source_id: str) -> set[str]:
+        """返回该 owner+来源下仍有未终态作业的 item_id 集合。
+
+        阶段级“继续生成/重新生成”用它跳过已在途片段，避免整批因单个重复项被拒绝，
+        导致其余缺失片段也提交不出去。
+
+        口径必须与 enqueue_batch 的重复判定一致：只看 owner+source_id+item_id，
+        不看 source_kind；否则跨 source_kind 的在途记录仍会让整批冲突。
+        """
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT DISTINCT item_id FROM video_dispatch_jobs "
+                    "WHERE owner = %s AND source_id = %s "
+                    "AND state NOT IN ('succeeded', 'failed', 'cancelled')",
+                    (str(owner), str(source_id)),
+                )
+                return {str(row["item_id"]) for row in cur.fetchall()}
+
     def get_job_by_request(self, owner: str, request_key: str, item_id: str) -> Optional[Dict[str, Any]]:
         with transaction() as conn:
             with conn.cursor() as cur:

@@ -28,11 +28,12 @@ from api.services.project_helpers import (
 )
 from config import Config, settings
 from core.artifact_publisher import PublicationError
-from core.identity import CurrentUser, get_current_user
+from core.identity import CurrentUser, get_current_user, owner_key
 from core.log_context import set_session_context
 from core.media_refs import MediaInputError, MediaNotFound, canonicalize_media_payload, canonicalize_media_value
 from core.orchestrator import validate_upload_identifier
 from core.ownership import assert_session_owner
+from core.video_dispatch_runtime import get_dispatch_runtime
 from core.script_errors import (
     CastReparseNotReadyError,
     CastReparseStateError,
@@ -58,6 +59,28 @@ async def current_owner_session(
 ) -> CurrentUser:
     await run_in_threadpool(assert_session_owner, workflow_engine, session_id, user)
     return user
+
+
+def _apply_video_inflight_overlay(artifact, owner_login: str, session_id: str):
+    """把 dispatch 在途片段投影成 running，避免无版本时被显示成 failed/可重试。
+
+    只改读取结果，不写会话状态；作业结束后 overlay 自然消失，不会留下永久 running。
+    """
+    runtime = get_dispatch_runtime()
+    if runtime is None or not isinstance(artifact, dict) or not owner_login:
+        return artifact
+    try:
+        inflight = runtime.service.inflight_item_ids(
+            owner=owner_key(owner_login), source_id=session_id
+        )
+    except Exception:  # noqa: BLE001 - 状态读取失败不得影响项目状态接口
+        return artifact
+    if not inflight:
+        return artifact
+    for clip in artifact.get("clips") or []:
+        if isinstance(clip, dict) and str(clip.get("id") or "") in inflight:
+            clip["status"] = "running"
+    return artifact
 
 
 async def _engine_call(fn, *args, **kwargs):
@@ -974,7 +997,18 @@ async def execute_stage(
 
 @router.get("/api/project/{session_id}/status")
 async def get_project_status(session_id: str, user: CurrentUser = Depends(current_owner_session)):
-    snapshot = await run_in_threadpool(workflow_engine.get_status_snapshot, session_id)
+    def _status():
+        snapshot = workflow_engine.get_status_snapshot(session_id)
+        if not snapshot:
+            return None
+        video = (snapshot.get("artifacts") or {}).get("video_generation")
+        if video is not None:
+            _apply_video_inflight_overlay(
+                video, str(snapshot.get("owner") or ""), session_id
+            )
+        return snapshot
+
+    snapshot = await run_in_threadpool(_status)
     if not snapshot:
         raise HTTPException(404, "Session not found")
     return snapshot
@@ -985,7 +1019,18 @@ async def get_project_status_from_disk(
     session_id: str, user: CurrentUser = Depends(current_owner_session)
 ):
     # 兼容旧前端路由名；实际读取统一走 WorkflowEngine 的 DB 读模型。
-    snapshot = await run_in_threadpool(workflow_engine.get_status_snapshot, session_id)
+    def _status():
+        snapshot = workflow_engine.get_status_snapshot(session_id)
+        if not snapshot:
+            return None
+        video = (snapshot.get("artifacts") or {}).get("video_generation")
+        if video is not None:
+            _apply_video_inflight_overlay(
+                video, str(snapshot.get("owner") or ""), session_id
+            )
+        return snapshot
+
+    snapshot = await run_in_threadpool(_status)
     if not snapshot:
         raise HTTPException(404, "Session not found")
     return snapshot
@@ -996,6 +1041,10 @@ async def get_artifact(
     session_id: str, stage: str, user: CurrentUser = Depends(current_owner_session)
 ):
     artifact = await _engine_call(workflow_engine.get_artifact_snapshot, session_id, stage)
+    if stage == "video_generation" and artifact is not None:
+        await run_in_threadpool(
+            _apply_video_inflight_overlay, artifact, user.login, session_id
+        )
 
     if artifact is not None:
         return {"stage": stage, "artifact": artifact}

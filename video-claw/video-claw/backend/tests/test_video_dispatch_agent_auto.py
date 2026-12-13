@@ -285,6 +285,86 @@ def test_auto_batch_holds_slots_and_fixed_snapshot(tmp_path, monkeypatch):
 
     runtime.stop()
 
+
+def test_auto_skips_inflight_segments_and_submits_remaining(tmp_path, monkeypatch):
+    """阶段级补生成遇到已在途片段时只跳过该片段，其余缺失片段仍入队。"""
+    data = _pool_data()
+    revision = compute_revision(data)
+    repo = VideoDispatchRepo()
+    _qualify(repo, data)
+    service = DispatchService(
+        pool_loader=lambda: (data, revision),
+        repo=repo,
+        boot_id="boot-auto",
+        clock=time.time,
+        sleep=lambda _seconds: None,
+        download_attempts=2,
+        max_safe_retries=1,
+        blocked_models_provider=lambda data: set(),
+    )
+    monkeypatch.setattr(service, "inflight_item_ids", lambda **_kwargs: {"seg-0"})
+    release = threading.Event()
+    submits: List[str] = []
+    runtime = DispatchRuntime(
+        service,
+        lambda instance, job: FakeTransport(release, submits),
+        interval=0.05,
+    )
+    runtime.start()
+    set_dispatch_runtime(runtime)
+    agent = VideoDirectorAgent()
+    agent.execution_root = str(tmp_path / "exec")
+    sid = f"s-{uuid.uuid4().hex[:8]}"
+    result_holder: Dict[str, Any] = {}
+
+    def run() -> None:
+        result_holder["result"] = asyncio.run(
+            agent.process(_input(tmp_path, 2, sid))
+        )
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    deadline = time.monotonic() + 10
+    while len(submits) < 1 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert len(submits) == 1, submits
+    assert repo.get_job(submits[0])["item_id"] == "seg-1"
+
+    release.set()
+    worker.join(15)
+    assert not worker.is_alive()
+    payload = result_holder["result"]["payload"]
+    assert [item["id"] for item in payload["clips"]] == ["seg-0", "seg-1"]
+    # 在途片段即使没有版本也必须透出 running，不能落成 failed 让前端继续显示“重试”。
+    assert payload["clips"][0]["status"] == "running"
+    assert payload["clips"][1]["status"] == "done"
+    runtime.stop()
+
+
+def test_video_inflight_overlay_marks_clip_running(monkeypatch):
+    from api.routers import workflow as workflow_router
+
+    class _Service:
+        def inflight_item_ids(self, *, owner, source_id):
+            assert owner == owner_key("owner-auto")
+            assert source_id == "sid-overlay"
+            return {"seg-0"}
+
+    class _Runtime:
+        service = _Service()
+
+    monkeypatch.setattr(workflow_router, "get_dispatch_runtime", lambda: _Runtime())
+    artifact = {
+        "clips": [
+            {"id": "seg-0", "status": "failed"},
+            {"id": "seg-1", "status": "failed"},
+        ]
+    }
+    workflow_router._apply_video_inflight_overlay(artifact, "owner-auto", "sid-overlay")
+    assert artifact["clips"][0]["status"] == "running"
+    assert artifact["clips"][1]["status"] == "failed"
+
+
 def test_auto_wait_keeps_event_loop_responsive(tmp_path):
     data = _pool_data()
     revision = compute_revision(data)

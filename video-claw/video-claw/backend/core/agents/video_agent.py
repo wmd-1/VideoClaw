@@ -30,6 +30,7 @@ from core.log_context import escape_log_text
 from core.observability import current_call_context
 from core.prompt_source import resolve_effective_prompt
 from core.video_dispatch_runtime import get_dispatch_runtime
+from core.video_dispatch_service import DispatchUnavailable
 from core.video_generation_service import BatchVideoItem
 from core.video_params import resolve_effective_duration
 from core.video_reference_gate import MAX_VIDEO_REFERENCE_IMAGES, limit_reference_images
@@ -623,10 +624,12 @@ class VideoDirectorAgent(AgentInterface):
 
     def _build_payload(self, sid: str, segments: list, video_clips: Optional[list] = None,
                        rewrite_results: Optional[dict] = None,
-                       failure_markers: Optional[dict] = None) -> dict:
+                       failure_markers: Optional[dict] = None,
+                       inflight_item_ids: Optional[set] = None) -> dict:
         clips = []
         clip_map = {c.get("id"): c for c in (video_clips or []) if isinstance(c, dict) and c.get("id")}
         failure_markers = failure_markers or {}
+        inflight = inflight_item_ids or set()
         existing_rewrite_results = self._collect_rewrite_results(video_clips)
         rewrite_results = rewrite_results or {}
         for idx, seg in enumerate(segments, 1):
@@ -645,6 +648,10 @@ class VideoDirectorAgent(AgentInterface):
                 "versions": versions,
                 "status": asset_status(versions, stage_completed=True),
             }
+            # 无版本不等于失败：该片段可能已有 dispatch 在途作业。透出 running，
+            # 前端据此显示“正在生成”并隐藏重试按钮，避免再次提交被重复拒绝。
+            if segment_id in inflight:
+                item["status"] = "running"
             item = self._carry_over_item(item, clip_map.get(segment_id), versions)
             rewrite_result = rewrite_results.get(segment_id) or existing_rewrite_results.get(segment_id)
             if rewrite_result:
@@ -907,17 +914,40 @@ class VideoDirectorAgent(AgentInterface):
             )
 
         clip_failures_map: Dict[str, dict] = dict(skipped_failures)
+        owner = owner_key(owner_login)
+        # 阶段级补生成/重生成可能与本会话已在途的单片段作业重叠。整批入队对重复项
+        # 是原子的拒绝，单个在途片段会把其余缺失片段一起挡掉；这里先跳过在途项，
+        # 只提交真正需要新作业的片段。在途片段由它自己的作业继续推进。
+        skipped_inflight: List[str] = []
+        try:
+            inflight = runtime.service.inflight_item_ids(owner=owner, source_id=sid)
+        except DispatchUnavailable:
+            inflight = set()
+            logger.warning(
+                "[video_generation] inflight query unavailable session=%s", sid, exc_info=True
+            )
+        if inflight:
+            skipped_inflight = sorted(
+                item.item_id for item in items if item.item_id in inflight
+            )
+            if skipped_inflight:
+                items = [item for item in items if item.item_id not in inflight]
+                logger.info(
+                    "[video_generation] skip inflight session=%s items=%s",
+                    sid, ",".join(skipped_inflight),
+                )
         if not items:
             logger.info(
-                "[video_generation] nothing to enqueue session=%s targets=%d skipped=%d",
-                sid, len(targets), len(skipped_failures),
+                "[video_generation] nothing to enqueue session=%s targets=%d skipped=%d inflight=%d",
+                sid, len(targets), len(skipped_failures), len(skipped_inflight),
             )
-            self._report_progress("视频生成", "没有需要生成的片段", 95)
+            message = "其余片段已在生成中" if skipped_inflight else "没有需要生成的片段"
+            self._report_progress("视频生成", message, 95)
             return self._build_payload(
-                sid, segments, video_clips, {}, clip_failures_map
+                sid, segments, video_clips, {}, clip_failures_map,
+                inflight_item_ids=inflight,
             )
 
-        owner = owner_key(owner_login)
         execution_id = str(current_call_context().get("execution_id") or "")
         if not execution_id:
             execution_id = f"{sid}-{uuid.uuid4().hex[:8]}"
@@ -948,8 +978,6 @@ class VideoDirectorAgent(AgentInterface):
                 publish_result=publish_result,
             )
         except Exception as exc:  # noqa: BLE001 - 预检后容量竞态必须转片段错误
-            from core.video_dispatch_service import DispatchUnavailable
-
             if not isinstance(exc, DispatchUnavailable):
                 logger.exception(
                     "[video_generation] enqueue failed session=%s items=%d",
@@ -976,7 +1004,8 @@ class VideoDirectorAgent(AgentInterface):
                 },
             )
             return self._build_payload(
-                sid, segments, video_clips, {}, clip_failures_map
+                sid, segments, video_clips, {}, clip_failures_map,
+                inflight_item_ids=inflight,
             )
 
         logger.info(
@@ -1086,7 +1115,10 @@ class VideoDirectorAgent(AgentInterface):
             sid, len(items), succeeded, failed, cancelled, time.monotonic() - stage_started,
         )
         self._report_progress("视频生成", "完成", 100)
-        return self._build_payload(sid, segments, video_clips, {}, clip_failures_map)
+        return self._build_payload(
+            sid, segments, video_clips, {}, clip_failures_map,
+            inflight_item_ids=inflight,
+        )
 
 
     # ─── 核心流程 ───

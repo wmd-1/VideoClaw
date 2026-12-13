@@ -521,8 +521,8 @@ function ClipRow({
           <p className="mt-1 text-[10px] text-gray-400">清空后保存将恢复自动来源</p>
         ) : null}
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          {/* 已有视频显示重新生成；失败/旧数据空资源允许补生成。 */}
-          {!isStageRunning && (hasVideo || isFailed || canGenerateMissing) && (
+          {/* 已有视频显示重新生成；失败/旧数据空资源允许补生成。片段自身在途时隐藏，避免重复提交。 */}
+          {!isStageRunning && !isRunning && (hasVideo || isFailed || canGenerateMissing) && (
             <button
               onClick={onRegenerate}
               disabled={disabled}

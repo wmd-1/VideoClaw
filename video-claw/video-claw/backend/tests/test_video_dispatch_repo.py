@@ -71,6 +71,29 @@ def test_batch_enqueue_and_same_input_is_idempotent(owner: str):
     assert repo.count_queued() >= 2
 
 
+def test_inflight_item_ids_skips_terminal_and_other_owners(owner: str):
+    repo = VideoDispatchRepo()
+    jobs = [_job("req-1", "item-1"), _job("req-1", "item-2")]
+    for job in jobs:
+        job["source_id"] = "session-1"
+    first = repo.enqueue_batch(owner=owner, batch_id="batch-1", jobs=jobs)
+
+    other = _job("req-2", "item-3")
+    other["source_id"] = "session-1"
+    repo.enqueue_batch(owner=f"{owner}-other", batch_id="batch-2", jobs=[other])
+
+    assert repo.inflight_item_ids(owner=owner, source_id="session-1") == {
+        "item-1",
+        "item-2",
+    }
+
+    item_one_job = next(
+        row["job_id"] for row in first.jobs if row["item_id"] == "item-1"
+    )
+    repo.fail_queued_jobs(job_ids=[item_one_job], error_code="test")
+    assert repo.inflight_item_ids(owner=owner, source_id="session-1") == {"item-2"}
+
+
 def test_same_key_different_input_conflicts(owner: str):
     repo = VideoDispatchRepo()
     repo.enqueue_batch(owner=owner, batch_id="batch-1", jobs=[_job("req-1", "item-1")])

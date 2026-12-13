@@ -420,6 +420,13 @@ class DispatchService:
         except DB_ERRORS as exc:
             raise DispatchUnavailable(f"调度账本不可用：{exc}") from exc
 
+    def inflight_item_ids(self, *, owner: str, source_id: str) -> set[str]:
+        """该 owner+来源下仍在途的片段 id；阶段级补生成据此跳过重复项。"""
+        try:
+            return self._repo.inflight_item_ids(owner=owner, source_id=source_id)
+        except DB_ERRORS as exc:
+            raise DispatchUnavailable(f"调度账本不可用：{exc}") from exc
+
     def job_phase(self, job_id: str) -> str:
         """队列阶段：queued / waiting_pool_unavailable；非排队直接返回状态。"""
         job = self.get_job(str(job_id))
