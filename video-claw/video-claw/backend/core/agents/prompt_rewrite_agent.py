@@ -656,6 +656,22 @@ class PromptRewriteAgent(AgentInterface):
             return None
         return resolution.contract.contract
 
+    @staticmethod
+    def _duration_model(input_data: Dict, session_meta: Dict, mode: str) -> tuple[str, Any]:
+        """改写只借用视频模型做时长归一，不能因资源池/具体视频模型缺失而阻断。
+
+        auto 模式且池可用时优先用池契约；否则尝试具体视频模型能力；两者都没有时
+        回退空模型，由 resolve_effective_duration 使用 H3 默认区间。
+        """
+        contract = PromptRewriteAgent._duration_contract(input_data, session_meta, mode)
+        if contract is not None:
+            return "", contract
+        try:
+            _, model = VideoDirectorAgent._select_video_model(input_data, session_meta)
+        except ValueError:
+            model = ""
+        return model, contract
+
     # ─── 权威事实（B：角色与场景知识注入） ───
 
     @staticmethod
@@ -1410,11 +1426,7 @@ class PromptRewriteAgent(AgentInterface):
             or session_meta.get("video_generation_mode")
             or "first_frame"
         )
-        contract = self._duration_contract(input_data, session_meta, mode)
-        if contract is not None:
-            video_model = ""
-        else:
-            _, video_model = VideoDirectorAgent._select_video_model(input_data, session_meta)
+        video_model, contract = self._duration_model(input_data, session_meta, mode)
         session_override = input_data.get("video_duration") or session_meta.get("video_duration")
         segments = self._collect_segments(
             storyboard_artifact,

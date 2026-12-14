@@ -509,7 +509,7 @@ def _preflight_auto_video_pool(stage: str, values: dict) -> None:
         )
 
 
-def _require_model_fields(values: dict) -> None:
+def _require_model_fields(values: dict, stage: str = "") -> None:
     # 图片评分关闭时不需要 VLM；H3 grounding 无 VLM 时按既有契约降级 text_only。
     required = tuple(
         field for field in REQUIRED_MODEL_FIELDS
@@ -518,10 +518,11 @@ def _require_model_fields(values: dict) -> None:
     mode = str(values.get("video_generation_mode") or "first_frame")
     if mode == "reference":
         # reference 模式参考图阶段跳过（不生成分镜图），图生图模型非必需；
-        # 文生图仍必需（角色/场景设计依赖）。本函数无阶段参数，故按会话模式放行。
+        # 文生图仍必需（角色/场景设计依赖）。这里按会话模式放行，不绑定具体阶段。
         required = tuple(field for field in required if field != "image_it2i_model")
     missing = [field for field in required if not values.get(field)]
-    if not _is_auto_dispatch(values) and not _active_video_model(values):
+    # 具体视频模型只在项目启动或视频阶段要求；改写等阶段不依赖资源池/视频模型。
+    if stage in ("", "video_generation") and not _is_auto_dispatch(values) and not _active_video_model(values):
         missing.append("video_model")
     if missing:
         raise HTTPException(
@@ -965,7 +966,7 @@ async def execute_stage(
     # 生成模式以会话 meta 为唯一权威：管理员 body 也不得覆盖，避免绕过模式闸/健康检查。
     input_data["video_generation_mode"] = _authoritative_session_mode(state)
     _preflight_reference_mode_dependency(stage, input_data, state=state)
-    _require_model_fields(input_data)
+    _require_model_fields(input_data, stage)
     _preflight_stage_models(stage, input_data)
     _preflight_video_user_gate(stage, user, session_id)
 

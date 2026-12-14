@@ -138,3 +138,40 @@ def test_authoritative_context_reuses_canonical_h3_appearance_and_voice():
     # H3 描述之外，原始设定作为补充保留，避免漏掉剧本明确特征
     assert "原始设定" in text
     assert "旧中文描述" in text
+
+
+def test_duration_model_falls_back_without_pool_or_video_model(monkeypatch):
+    """改写阶段不能因为资源池未就绪/具体视频模型缺失而无法运行。"""
+    monkeypatch.setattr(
+        PromptRewriteAgent,
+        "_duration_contract",
+        staticmethod(lambda *_args, **_kwargs: None),
+    )
+    model, contract = PromptRewriteAgent._duration_model({}, {}, "first_frame")
+    assert model == ""
+    assert contract is None
+
+    model, contract = PromptRewriteAgent._duration_model(
+        {"video_first_frame_model": "video-model"}, {}, "first_frame"
+    )
+    assert model == "video-model"
+    assert contract is None
+
+
+def test_require_model_fields_does_not_require_video_model_for_rewrite():
+    import pytest
+    from fastapi import HTTPException
+
+    from api.routers.workflow import _require_model_fields
+
+    values = {
+        "llm_model": "llm",
+        "vlm_model": "vlm",
+        "image_t2i_model": "t2i",
+        "image_it2i_model": "i2i",
+        "video_dispatch_mode": "manual",
+    }
+    # 改写阶段只依赖文本/视觉模型，不因具体视频模型缺失而阻断。
+    _require_model_fields(values, "prompt_rewrite")
+    with pytest.raises(HTTPException):
+        _require_model_fields(values, "video_generation")
