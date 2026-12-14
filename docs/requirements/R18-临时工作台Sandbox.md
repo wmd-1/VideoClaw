@@ -116,4 +116,4 @@
 
 - `.qoder/repowiki/zh/content/Pipeline、Sandbox 与 SSE 事件流.md`
 - `openspec/changes/video-dispatch-review-hardening/proposal.md`
-- `docs/reference/video-dispatch-operations.md`
+- `docs/reference/视频资源池运维操作说明.md`

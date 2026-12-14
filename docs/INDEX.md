@@ -74,8 +74,8 @@
 | `迁移机配置参考：MiniMax-H3 完整 config.md` | 推理机分离部署时的完整 `config.yaml` 模板与自检命令 |
 | `迁移机-Pika-H3-Flex-video_profiles.yaml` | Pika-H3-Flex 迁移机资源池整理版：480P/768P、11 种画幅、时长 5–15s；`short_edge` 使用按分辨率映射，自动调度按所选 resolution 取 480/768 |
 | `迁移机-Pika-H3-Flex-config片段.yaml` | Pika-H3-Flex 迁移机自定义模型片段整理版：480P/768P、11 种画幅、时长 5–15s；移除 `short_edge` 以便按 resolution 推导 480/768 |
-| `video-dispatch-operations.md` | 视频资源池诊断、隔离槽释放、排空/停用接口与 SQL 兜底操作 |
-| `tips.md` | 打包迁移（tar 排除清单）等运维小抄 |
+| `视频资源池运维操作说明.md` | 视频资源池诊断、隔离槽释放、排空/停用接口与 SQL 兜底操作 |
+| `项目打包与迁移小抄.md` | 打包迁移（tar/zip 排除清单）等运维小抄 |
 
 ## 五、旧路径对照（2026-10-12 目录重整）
 
@@ -89,7 +89,7 @@
 | `docs/决策：H3 提示词改写内嵌化——原生 Skill 集成方案.md` | `docs/decisions/决策：H3 提示词改写内嵌化——原生 Skill 集成方案.md` |
 | `docs/MiniMax-H3_docs/` | `docs/reference/MiniMax-H3/` |
 | `docs/迁移机配置参考：MiniMax-H3 完整 config.md` | `docs/reference/迁移机配置参考：MiniMax-H3 完整 config.md` |
-| `docs/tips.md` | `docs/reference/tips.md` |
+| `docs/tips.md` | `docs/reference/项目打包与迁移小抄.md` |
 
 `docs/README.md`、`docs/README_EN.md`、`docs/WORKFLOW.md` 未移动。
 

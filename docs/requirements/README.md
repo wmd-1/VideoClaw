@@ -99,10 +99,10 @@ flowchart LR
 | 需求域 | 主要 wiki 章节 | 主要 docs |
 |---|---|---|
 | 主流程 | `六阶段工作流与 Agent 编排`、`剧本、分镜与 H3 提示词改写` | `WORKFLOW.md`、`docs/designs/剧本修改自动重解析与剧本锁方案-2026-11-24.md` |
-| 视频与资源池 | `视频生成、资源池与受管派发`、`模型能力注册与自定义 Provider 协议` | `docs/designs/视频生成自动调度与实例池方案-2026-11-19.md`、`docs/reference/video-dispatch-operations.md` |
+| 视频与资源池 | `视频生成、资源池与受管派发`、`模型能力注册与自定义 Provider 协议` | `docs/designs/视频生成自动调度与实例池方案-2026-11-19.md`、`docs/reference/视频资源池运维操作说明.md` |
 | 平台与安全 | `身份、用户空间与媒体安全`、`会话持久化、检查点与恢复` | `docs/designs/用户与个人空间设计方案.md`、`docs/reference/用户空间验收矩阵.md` |
 | 前端与接入 | `前端工作台、阶段 UI 与 API 契约`、`OpenClaw Skill 与多端集成` | `docs/handoffs/Handoff 6：SLB 统一前缀接入与前端文案·入口开关改造.md` |
-| 交付保障 | `配置、构建、部署与运维`、`测试体系与验证入口` | `docs/designs/迁移服务器迁移方案-2026-11-04.md`、`docs/reference/tips.md` |
+| 交付保障 | `配置、构建、部署与运维`、`测试体系与验证入口` | `docs/designs/迁移服务器迁移方案-2026-11-04.md`、`docs/reference/项目打包与迁移小抄.md` |
 
 ## 八、维护约定
 
