@@ -50,6 +50,16 @@ const SHOT_TYPE_DECOR = {
   '特写': { bg: 'bg-rose-50', text: 'text-rose-600', border: 'border-rose-100' },
 };
 
+/** 编辑态删除图标：常显（不依赖 hover），分镜与整片段删除共用同一形态 */
+const DELETE_ICON_BUTTON_CLASS = 'p-1 rounded-md text-red-500 hover:text-red-600 hover:bg-red-50 transition-colors';
+
+/** 单个分镜允许为 0 秒，但一个片段的总时长不得低于该值（改写按片段进行） */
+const SEGMENT_MIN_DURATION = 5;
+
+const segmentDuration = (seg: Segment): number => (
+  (seg.shots || []).reduce((sum, s) => sum + (Number(s.duration) || 0), 0)
+);
+
 // ─── 主组件 ───
 
 export default function StoryboardStage({ 
@@ -107,27 +117,80 @@ export default function StoryboardStage({
   const [editEpisodes, setEditEpisodes] = useState<Episode[]>([]);
   const [rawJson, setRawJson] = useState('');
 
+  // 编辑态校验：单个分镜可为 0，但片段总时长必须 >= SEGMENT_MIN_DURATION，否则禁止保存
+  const rawParsed = useMemo<Episode[] | null>(() => {
+    if (!isEditing || editMode !== 'raw') return null;
+    try {
+      const parsed = JSON.parse(rawJson);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }, [isEditing, editMode, rawJson]);
+
+  const rawParseInvalid = isEditing && editMode === 'raw' && rawParsed === null;
+
+  const durationIssues = useMemo(() => {
+    if (!isEditing) return [] as { episode: number; segment: string; duration: number }[];
+    const source = editMode === 'raw' ? rawParsed : editEpisodes;
+    if (!source) return [];
+    const issues: { episode: number; segment: string; duration: number }[] = [];
+    source.forEach(ep => {
+      (ep.segments || []).forEach(seg => {
+        const duration = segmentDuration(seg);
+        if (duration < SEGMENT_MIN_DURATION) {
+          issues.push({
+            episode: Number(ep.episode_number),
+            segment: String(seg.segment_number ?? seg.segment_id ?? ''),
+            duration,
+          });
+        }
+      });
+    });
+    return issues;
+  }, [isEditing, editMode, rawParsed, editEpisodes]);
+
+  const saveBlockedReason = rawParseInvalid
+    ? 'JSON 格式无效，请修正后再保存'
+    : durationIssues.length > 0
+      ? `有 ${durationIssues.length} 个片段总时长低于 ${SEGMENT_MIN_DURATION}s，请调整后再保存`
+      : '';
+
   // ─── 编辑逻辑 ───
 
+  // 片段总时长始终由分镜时长求和得出（与后端校验口径一致），避免删除/改时长后统计或落库值过期
+  const normalizeEpisodes = useCallback((list: Episode[]): Episode[] => (
+    list.map(ep => ({
+      ...ep,
+      segments: (ep.segments || []).map(seg => ({
+        ...seg,
+        total_duration: segmentDuration(seg),
+      })),
+    }))
+  ), []);
+
   const startEdit = useCallback(() => {
-    setEditEpisodes(JSON.parse(JSON.stringify(episodes)));
-    setRawJson(JSON.stringify(episodes, null, 2));
+    const copied = normalizeEpisodes(JSON.parse(JSON.stringify(episodes)));
+    setEditEpisodes(copied);
+    setRawJson(JSON.stringify(copied, null, 2));
     setIsEditing(true);
     setEditMode('structured');
-  }, [episodes]);
+  }, [episodes, normalizeEpisodes]);
 
   const cancelEdit = useCallback(() => setIsEditing(false), []);
 
   const handleSave = useCallback(() => {
+    if (saveBlockedReason) return;
     let finalEpisodes: Episode[];
     if (editMode === 'raw') {
-      try { finalEpisodes = JSON.parse(rawJson); } catch { finalEpisodes = editEpisodes; }
+      if (!rawParsed) return;
+      finalEpisodes = rawParsed;
     } else {
       finalEpisodes = editEpisodes;
     }
-    onIntervene({ modified_storyboard: finalEpisodes });
+    onIntervene({ modified_storyboard: normalizeEpisodes(finalEpisodes) });
     setIsEditing(false);
-  }, [editMode, rawJson, editEpisodes, onIntervene]);
+  }, [saveBlockedReason, editMode, rawParsed, editEpisodes, onIntervene, normalizeEpisodes]);
 
   const switchEditMode = (mode: 'structured' | 'raw') => {
     if (mode === 'raw') {
@@ -135,7 +198,7 @@ export default function StoryboardStage({
     } else {
       try { 
         const parsed = JSON.parse(rawJson);
-        if (Array.isArray(parsed)) setEditEpisodes(parsed);
+        if (Array.isArray(parsed)) setEditEpisodes(normalizeEpisodes(parsed));
       } catch { /* ignore */ }
     }
     setEditMode(mode);
@@ -168,7 +231,9 @@ export default function StoryboardStage({
       const newSegments = ep.segments.map((seg, j) => {
         if (j !== segIdx) return seg;
         const newShot: Shot = { shot_number: seg.shots.length + 1, shot_type: '近景', duration: 5, content: '' };
-        return { ...seg, shots: [...seg.shots, newShot], total_duration: seg.total_duration + 5 };
+        const newShots = [...seg.shots, newShot];
+        const newTotal = newShots.reduce((sum, s) => sum + (Number(s.duration) || 0), 0);
+        return { ...seg, shots: newShots, total_duration: newTotal };
       });
       return { ...ep, segments: newSegments };
     }));
@@ -183,6 +248,16 @@ export default function StoryboardStage({
         const newTotal = newShots.reduce((sum, s) => sum + (Number(s.duration) || 0), 0);
         return { ...seg, shots: newShots.map((s, idx) => ({...s, shot_number: idx + 1})), total_duration: newTotal };
       });
+      return { ...ep, segments: newSegments };
+    }));
+  };
+
+  const deleteSegment = (epIdx: number, segIdx: number) => {
+    setEditEpisodes(prev => prev.map((ep, i) => {
+      if (i !== epIdx) return ep;
+      const newSegments = ep.segments
+        .filter((_, j) => j !== segIdx)
+        .map((seg, idx) => ({ ...seg, segment_number: idx + 1 }));
       return { ...ep, segments: newSegments };
     }));
   };
@@ -227,7 +302,7 @@ export default function StoryboardStage({
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
-            {hasEpisodes && !isEditing && (
+            {hasEpisodes && (
               <div className="flex flex-wrap items-center min-h-12 gap-3 sm:gap-5 px-4 sm:px-5 py-2 bg-violet-50 rounded-xl border border-violet-100 shadow-sm">
                 <div className="flex items-center gap-2">
                   <Film className="w-3.5 h-3.5 text-violet-500" />
@@ -260,7 +335,16 @@ export default function StoryboardStage({
                 <button onClick={cancelEdit} className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium text-gray-500 hover:bg-gray-100">
                   <X className="w-3.5 h-3.5" />取消
                 </button>
-                <button onClick={handleSave} className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium text-white bg-violet-500 hover:bg-violet-600">
+                <button
+                  onClick={handleSave}
+                  disabled={Boolean(saveBlockedReason)}
+                  title={saveBlockedReason || undefined}
+                  className={`flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium text-white transition-colors ${
+                    saveBlockedReason
+                      ? 'bg-gray-300 cursor-not-allowed'
+                      : 'bg-violet-500 hover:bg-violet-600'
+                  }`}
+                >
                   <Save className="w-3.5 h-3.5" />保存
                 </button>
               </div>
@@ -272,6 +356,17 @@ export default function StoryboardStage({
           <div role="alert" className="mb-4 flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
             <AlertCircle className="mt-0.5 h-4 w-4 flex-shrink-0" />
             <span>{state.error}</span>
+          </div>
+        )}
+
+        {isEditing && saveBlockedReason && (
+          <div role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700">
+            <span className="font-bold">{saveBlockedReason}</span>
+            {durationIssues.length > 0 && (
+              <span className="ml-1">
+                （{durationIssues.map(i => `第${i.episode}集片段${i.segment}=${i.duration}s`).join('、')}）
+              </span>
+            )}
           </div>
         )}
 
@@ -379,7 +474,29 @@ export default function StoryboardStage({
                               </div>
                             </div>
                           </div>
-                          <span className="text-xs font-black text-violet-600 bg-violet-50 px-2.5 py-1 rounded-full">{segment.total_duration}s</span>
+                          <div className="flex items-center gap-2">
+                            {isEditing && segmentDuration(segment) < SEGMENT_MIN_DURATION && (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-red-600 bg-red-50 border border-red-200 px-2 py-1 rounded-full">
+                                <AlertCircle className="w-3 h-3" /> 片段总时长最低 {SEGMENT_MIN_DURATION}s
+                              </span>
+                            )}
+                            <span className={`text-xs font-black px-2.5 py-1 rounded-full ${
+                              isEditing && segmentDuration(segment) < SEGMENT_MIN_DURATION
+                                ? 'text-red-600 bg-red-100'
+                                : 'text-violet-600 bg-violet-50'
+                            }`}>{segment.total_duration}s</span>
+                            {isEditing && (
+                              <button
+                                type="button"
+                                onClick={() => deleteSegment(epIdx, segIdx)}
+                                title="删除片段"
+                                aria-label="删除片段"
+                                className={DELETE_ICON_BUTTON_CLASS}
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
+                          </div>
                         </div>
 
                         {/* 三级：分镜表格 */}
@@ -417,9 +534,15 @@ export default function StoryboardStage({
                                       {isEditing ? (
                                         <input 
                                           type="number" 
+                                          min={0}
+                                          step={1}
                                           value={shot.duration} 
-                                          onChange={e => updateShotField(epIdx, segIdx, sIdx, 'duration', Number(e.target.value))} 
-                                          className="w-12 bg-white border border-gray-200 rounded text-xs font-mono py-1 px-1 text-center focus:ring-1 focus:ring-violet-300 outline-none" 
+                                          onChange={e => updateShotField(
+                                            epIdx, segIdx, sIdx, 'duration',
+                                            Math.max(0, Number(e.target.value) || 0),
+                                          )} 
+                                          aria-label="分镜时长（秒）"
+                                          className="w-16 bg-white border border-gray-200 rounded text-xs font-mono py-1 px-1 text-center focus:ring-1 focus:ring-violet-300 outline-none" 
                                         />
                                       ) : (
                                         <span className="text-xs font-mono text-gray-500">{shot.duration}s</span>
@@ -439,7 +562,13 @@ export default function StoryboardStage({
                                     </td>
                                     {isEditing && (
                                       <td className="px-2 py-3">
-                                        <button onClick={() => deleteShot(epIdx, segIdx, sIdx)} className="p-1 text-gray-300 hover:text-red-500 transition-colors opacity-0 group-hover:opacity-100">
+                                        <button
+                                          type="button"
+                                          onClick={() => deleteShot(epIdx, segIdx, sIdx)}
+                                          title="删除分镜"
+                                          aria-label="删除分镜"
+                                          className={DELETE_ICON_BUTTON_CLASS}
+                                        >
                                           <Trash2 className="w-3.5 h-3.5" />
                                         </button>
                                       </td>
@@ -475,6 +604,8 @@ export default function StoryboardStage({
         onConfirm={onConfirm} 
         onEdit={!isEditing ? startEdit : undefined}
         onSave={isEditing ? handleSave : undefined}
+        saveDisabled={isEditing && Boolean(saveBlockedReason)}
+        saveDisabledReason={saveBlockedReason}
         onExecute={onExecute}
         onRegenerateStage={onRegenerateStage}
         showConfirm={showConfirm}

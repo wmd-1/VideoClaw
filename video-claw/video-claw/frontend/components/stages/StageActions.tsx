@@ -14,6 +14,9 @@ interface StageActionsProps {
   onConfirm: (options?: { allowFailedItems?: boolean }) => void;
   onEdit?: () => void;
   onSave?: () => void;
+  /** 编辑保存禁用（如分镜片段总时长未达最低值） */
+  saveDisabled?: boolean;
+  saveDisabledReason?: string;
   onSaveSelections?: () => Promise<void>;
   onExecute?: () => void;
   onRegenerateStage?: () => void;
@@ -47,6 +50,8 @@ export default function StageActions({
   onConfirm,
   onEdit,
   onSave,
+  saveDisabled = false,
+  saveDisabledReason = '',
   onSaveSelections,
   onExecute,
   onRegenerateStage,
@@ -151,7 +156,8 @@ export default function StageActions({
         {showActions && onSave && (
           <button
             onClick={onSave}
-            disabled={isRunning}
+            disabled={isRunning || saveDisabled}
+            title={saveDisabled ? saveDisabledReason || undefined : undefined}
             className="flex items-center gap-2 px-4 py-2 bg-white border border-blue-300 text-blue-600 rounded-lg text-sm font-medium hover:bg-blue-50 transition-colors disabled:border-gray-200 disabled:bg-gray-100 disabled:text-gray-400 disabled:opacity-100 disabled:cursor-not-allowed disabled:hover:bg-gray-100 disabled:hover:text-gray-400"
           >
             <Save className="w-4 h-4" />
