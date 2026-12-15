@@ -202,8 +202,11 @@ class CustomVideoTransport(DispatchTransport):
         client = self._client(attempt=attempt)
         try:
             client.cancel_job(remote_id)
-        except Exception:  # noqa: BLE001 - 取消未确认继续持槽
-            logger.warning("managed cancel request failed: %s", remote_id, exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - 取消未确认继续持槽
+            if _is_remote_job_not_found(exc):
+                logger.info("managed cancel skipped (remote job not found): %s", remote_id)
+            else:
+                logger.warning("managed cancel request failed: %s: %s", remote_id, exc)
             return False
         finally:
             _close(client)
@@ -221,11 +224,22 @@ class CustomVideoTransport(DispatchTransport):
                 getattr(getattr(exc, "response", None), "status_code", "?"),
             )
             return False
-        except Exception:  # noqa: BLE001 - 查询不到终态时保持持槽
-            logger.warning("managed cancel check failed remote=%s", remote_id, exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - 查询不到终态时保持持槽
+            if _is_remote_job_not_found(exc):
+                # 远端已无该任务记录（推理服务重启/OOM 回收等）：仍保持持槽等待人工核对，
+                # 但不再输出完整 traceback 作为错误日志。
+                logger.warning("managed cancel unconfirmed remote=%s (remote job not found)", remote_id)
+            else:
+                logger.warning("managed cancel check failed remote=%s: %s", remote_id, exc)
             return False
         finally:
             _close(checker)
+
+
+def _is_remote_job_not_found(exc: BaseException) -> bool:
+    """远端任务记录已不存在（自定义视频接口列表/详情均查不到），区别于网络/协议错误。"""
+    text = str(exc or "").strip().lower()
+    return "查询不到状态" in text or "job not found" in text or "task not found" in text
 
 
 def _default_client(meta: Dict[str, Any]):

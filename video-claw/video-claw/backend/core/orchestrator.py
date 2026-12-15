@@ -1266,6 +1266,29 @@ class WorkflowEngine:
         execution = state.executions.get(run.stage.value)
         return str((execution or {}).get("execution_id") or "") == run.execution_id
 
+    @staticmethod
+    def _clear_stale_item_failures(state: WorkflowState, stage: WorkflowStage) -> None:
+        """全量重跑开始时清掉上一轮失败条目的错误标记。
+
+        只清 status=failed 与 error/error_type，保留 selected/versions 等用户资产；
+        避免运行中刷新页面仍看到上一次执行的失败提示（真正的新失败会由本轮事件重新写入）。
+        """
+        containers = workflow_store.ITEM_CONTAINERS.get(stage.value, ())
+        artifact = state.artifacts.get(stage.value)
+        if not containers or not isinstance(artifact, dict):
+            return
+        for container in containers:
+            items = artifact.get(container)
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("status") == "failed":
+                    item["status"] = "pending"
+                    item.pop("error_type", None)
+                    item.pop("error", None)
+
     @classmethod
     def _merge_asset_update(cls, artifact: Dict[str, Any], asset_update: Dict[str, Any],
                             baseline_fields: Optional[Dict[str, Any]] = None) -> None:
@@ -3422,6 +3445,8 @@ class WorkflowEngine:
                         and self._is_preview_only_delete(run.intervention)
                         and script_guard.script_locked(after)
                     )
+                    # 全量重跑开始：清掉上一轮失败条目的旧错误标记（保留选择与版本）
+                    self._clear_stale_item_failures(after, stage)
                     # 锁态 delete_continue 只丢弃预览，不得把停点退回剧本而解除锁。
                     if not locked_preview_delete:
                         after.current_stage = stage
@@ -3685,6 +3710,9 @@ class WorkflowEngine:
                     artifact = copy.deepcopy(artifact) if isinstance(artifact, dict) else {}
                     self._merge_asset_update(artifact, item, baseline_fields)
                     after.artifacts[stage_key] = artifact
+                    if after.status.get(stage_key) == "error":
+                        # 用户单条目重试已推进：旧阶段失败态交给产物完整性重算（不再永久粘滞）
+                        after.status[stage_key] = "pending"
                     self._recalculate_all_statuses(after)
 
                 self._mutate(sid, apply, published=published, publisher=run.publisher)
@@ -3925,10 +3953,21 @@ class WorkflowEngine:
             return states
 
         with run.lock:
-            state, _ = self._mutate(
-                run.session_id, apply, published=published,
-                execution_states=execution_states, publisher=run.publisher, publish_stage=stage_key,
-            )
+            try:
+                state, _ = self._mutate(
+                    run.session_id, apply, published=published,
+                    execution_states=execution_states, publisher=run.publisher, publish_stage=stage_key,
+                )
+            except CommitStale as exc:
+                # 执行已被其它路径收口（如并发失败/抢占后 finish 已被记录）：丢弃本次迟到收尾，
+                # 不得让收尾异常泄漏为未回收的后台任务异常
+                run.discarded = True
+                run.finished = True
+                logger.warning(
+                    "late finish ignored (execution already settled): %s/%s/%s: %s",
+                    run.session_id, stage_key, run.execution_id, exc,
+                )
+                return None
         run.finished = True
         if cast_reparse_requested:
             self._notify_cast_reparse(run.session_id)

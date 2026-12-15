@@ -341,6 +341,101 @@ def test_auto_skips_inflight_segments_and_submits_remaining(tmp_path, monkeypatc
     runtime.stop()
 
 
+def test_fail_orphaned_queued_jobs_unblocks_retry():
+    """上一轮遗留的 queued 作业（从未派发）不再阻塞同片段重新提交。"""
+    data = _pool_data()
+    revision = compute_revision(data)
+    repo = VideoDispatchRepo()
+    _qualify(repo, data)
+    service = DispatchService(
+        pool_loader=lambda: (data, revision),
+        repo=repo,
+        boot_id="boot-auto",
+        clock=time.time,
+        sleep=lambda _seconds: None,
+        download_attempts=2,
+        max_safe_retries=1,
+        blocked_models_provider=lambda data: set(),
+    )
+    owner, sid = "owner-x", "sid-orphan"
+    base_job = {
+        "item_id": "seg-0",
+        "request_key": "rk-0",
+        "source_kind": "workflow",
+        "source_id": sid,
+        "execution_id": "old-exec",
+        "dispatch_mode": "auto",
+        "profile_id": "p1",
+        "profile_revision": 1,
+        "snapshot_json": {},
+    }
+    result = repo.enqueue_batch(
+        owner=owner, batch_id="old-batch", jobs=[dict(base_job)],
+        queue_timeout_seconds=3600, max_queued_jobs=10,
+    )
+    assert result.jobs[0]["state"] == "queued"
+    assert repo.inflight_item_ids(owner=owner, source_id=sid) == {"seg-0"}
+    assert repo.queued_job_ids(owner=owner, source_id=sid) == [str(result.jobs[0]["job_id"])]
+
+    assert service.fail_orphaned_queued_jobs(owner=owner, source_id=sid) == 1
+    job = repo.get_job(str(result.jobs[0]["job_id"]))
+    assert job["state"] == "failed"
+    assert (job.get("error_json") or {}).get("error_code") == "interrupted"
+    assert repo.inflight_item_ids(owner=owner, source_id=sid) == set()
+    # 旧作业已终态：同一片段/同输入重新提交不再被 DispatchConflict 拒绝
+    retry_job = {**base_job, "request_key": "rk-1", "execution_id": "new-exec"}
+    retried = repo.enqueue_batch(
+        owner=owner, batch_id="new-batch", jobs=[retry_job],
+        queue_timeout_seconds=3600, max_queued_jobs=10,
+    )
+    assert retried.jobs[0]["state"] == "queued"
+
+
+def test_fail_orphaned_queued_jobs_keeps_current_execution_queued():
+    """清理旧排队作业时必须保留当前执行自己的 queued 作业（不得误杀正常排队）。"""
+    data = _pool_data()
+    revision = compute_revision(data)
+    repo = VideoDispatchRepo()
+    _qualify(repo, data)
+    service = DispatchService(
+        pool_loader=lambda: (data, revision),
+        repo=repo,
+        boot_id="boot-auto",
+        clock=time.time,
+        sleep=lambda _seconds: None,
+        download_attempts=2,
+        max_safe_retries=1,
+        blocked_models_provider=lambda data: set(),
+    )
+    owner, sid = "owner-keep", "sid-keep"
+    old_job = repo.enqueue_batch(
+        owner=owner, batch_id="old-batch",
+        jobs=[{
+            "item_id": "seg-0", "request_key": "rk-old", "source_kind": "workflow",
+            "source_id": sid, "execution_id": "exec-old", "dispatch_mode": "auto",
+            "profile_id": "p1", "profile_revision": 1, "snapshot_json": {},
+        }],
+        queue_timeout_seconds=3600, max_queued_jobs=10,
+    ).jobs[0]
+    current_job = repo.enqueue_batch(
+        owner=owner, batch_id="current-batch",
+        jobs=[{
+            "item_id": "seg-1", "request_key": "rk-current", "source_kind": "workflow",
+            "source_id": sid, "execution_id": "exec-current", "dispatch_mode": "auto",
+            "profile_id": "p1", "profile_revision": 1, "snapshot_json": {},
+        }],
+        queue_timeout_seconds=3600, max_queued_jobs=10,
+    ).jobs[0]
+
+    assert service.fail_orphaned_queued_jobs(
+        owner=owner, source_id=sid, keep_execution_id="exec-current"
+    ) == 1
+    assert repo.get_job(str(old_job["job_id"]))["state"] == "failed"
+    assert repo.get_job(str(current_job["job_id"]))["state"] == "queued"
+    # 当前执行的 queued 仍在途，不会被当作旧作业清理
+    assert repo.inflight_item_ids(owner=owner, source_id=sid) == {"seg-1"}
+
+
 def test_video_inflight_overlay_marks_clip_running(monkeypatch):
     from api.routers import workflow as workflow_router
 

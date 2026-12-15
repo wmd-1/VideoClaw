@@ -427,6 +427,37 @@ class DispatchService:
         except DB_ERRORS as exc:
             raise DispatchUnavailable(f"调度账本不可用：{exc}") from exc
 
+    def fail_orphaned_queued_jobs(
+        self, *, owner: str, source_id: str, keep_execution_id: Optional[str] = None
+    ) -> int:
+        """阶段重新执行前结束同一来源遗留的 queued 作业。
+
+        排队作业从未派发、不占物理槽；若其所属 execution 早已结束（重启/中断/停止），
+        它会一直作为“在途”阻塞同片段的重新提交。重新发起阶段时先按 source 收口，
+        并保留当前执行自己的 queued 作业（``keep_execution_id``），让本次执行可正常提交新作业。
+        """
+        try:
+            job_ids = self._repo.queued_job_ids(
+                owner=owner, source_id=source_id, keep_execution_id=keep_execution_id
+            )
+            if not job_ids:
+                return 0
+            reason = "上次执行遗留的排队作业已失效，请重新生成"
+            failed = self._repo.fail_queued_jobs(
+                job_ids=job_ids,
+                error_code="interrupted",
+                reason=reason,
+                payload=dispatch_error_payload("interrupted", reason),
+            )
+            if failed:
+                logger.info(
+                    "[video_generation][dispatch] orphaned queued jobs failed owner=%s source=%s count=%d",
+                    owner, source_id, failed,
+                )
+            return int(failed or 0)
+        except DB_ERRORS as exc:
+            raise DispatchUnavailable(f"调度账本不可用：{exc}") from exc
+
     def job_phase(self, job_id: str) -> str:
         """队列阶段：queued / waiting_pool_unavailable；非排队直接返回状态。"""
         job = self.get_job(str(job_id))

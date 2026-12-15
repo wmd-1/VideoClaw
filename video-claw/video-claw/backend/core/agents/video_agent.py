@@ -754,6 +754,10 @@ class VideoDirectorAgent(AgentInterface):
         character_art = artifacts.get("character_design", {})
         prompt_rewrite_art = artifacts.get("prompt_rewrite", {})
 
+        # 立即推送片段列表预览：生成/重试开始即可看到具体片段，而不是只有“启动中”
+        preview = self._build_preview(sid, segments, scene_map, video_clips)
+        self._report_progress("视频生成", "加载视频列表", 5, data={"assets_preview": {"clips": preview}})
+
         h3_artifacts = {"character_design": character_art, "reference_generation": ref_art}
         h3_style = resolve_style_key(input_data, session_meta)
         h3_grounding_model = resolve_grounding_model(input_data, session_meta)
@@ -915,6 +919,20 @@ class VideoDirectorAgent(AgentInterface):
 
         clip_failures_map: Dict[str, dict] = dict(skipped_failures)
         owner = owner_key(owner_login)
+        execution_id = str(current_call_context().get("execution_id") or "")
+        if not execution_id:
+            execution_id = f"{sid}-{uuid.uuid4().hex[:8]}"
+        # 上一轮执行遗留的 queued 作业从未派发、不占槽，却会一直作为“在途”挡住重试：
+        # 本次重新发起阶段前先收口（保留当前 execution 自己的排队作业），避免误杀同会话
+        # 仍有效的排队任务，也避免视频阶段一直停在等待确认直到重启服务。
+        try:
+            runtime.service.fail_orphaned_queued_jobs(
+                owner=owner, source_id=sid, keep_execution_id=execution_id
+            )
+        except Exception as exc:  # noqa: BLE001 - 清理失败不阻断本次提交
+            logger.warning(
+                "[video_generation] orphaned queued job cleanup failed session=%s: %s", sid, exc
+            )
         # 阶段级补生成/重生成可能与本会话已在途的单片段作业重叠。整批入队对重复项
         # 是原子的拒绝，单个在途片段会把其余缺失片段一起挡掉；这里先跳过在途项，
         # 只提交真正需要新作业的片段。在途片段由它自己的作业继续推进。
@@ -948,9 +966,6 @@ class VideoDirectorAgent(AgentInterface):
                 inflight_item_ids=inflight,
             )
 
-        execution_id = str(current_call_context().get("execution_id") or "")
-        if not execution_id:
-            execution_id = f"{sid}-{uuid.uuid4().hex[:8]}"
         from core.artifact_publisher import execution_work_root
 
         expected_root = execution_work_root(owner, "sessions", sid, execution_id)
@@ -1013,6 +1028,15 @@ class VideoDirectorAgent(AgentInterface):
             sid, handle.batch_id,
             ",".join(f"{item_id}:{job_id}" for item_id, job_id in handle.job_ids.items()),
         )
+        # 入队后立刻把本次提交的片段标为 running，刷新页面也能看到运行态而非旧失败/等待
+        for item in items:
+            self._report_progress(
+                "视频生成", f"启动生成: {item.item_id}", 5,
+                data={"asset_complete": {
+                    "type": "clips", "id": item.item_id, "status": "running",
+                    "selected": "", "versions": self._list_versions(sid, item.item_id),
+                }},
+            )
 
         done = 0
         item_started: Dict[str, float] = {}

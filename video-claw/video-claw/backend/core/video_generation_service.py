@@ -439,6 +439,26 @@ class VideoGenerationService:
         except Exception:  # noqa: BLE001 - 停止/超时必须继续收尾
             logger.warning("cancel job failed: %s", job_id, exc_info=True)
 
+    def fail_orphaned_queued_jobs(
+        self, *, owner: str, source_id: str, keep_execution_id: Optional[str] = None
+    ) -> int:
+        """阶段重试时收口同来源遗留的 queued 作业（从未派发；保留当前执行自己的排队作业）。"""
+        fn = getattr(self._dispatch, "fail_orphaned_queued_jobs", None)
+        if fn is None:
+            return 0
+        try:
+            return int(fn(owner=owner, source_id=source_id, keep_execution_id=keep_execution_id) or 0)
+        except TypeError:
+            # 兼容旧 Fake/自定义 dispatch 只接受 owner/source_id 的签名
+            try:
+                return int(fn(owner=owner, source_id=source_id) or 0)
+            except Exception as exc:  # noqa: BLE001 - 清理失败不阻断本次提交
+                logger.warning("orphaned queued job cleanup failed: %s", exc)
+                return 0
+        except Exception as exc:  # noqa: BLE001 - 清理失败不阻断本次提交
+            logger.warning("orphaned queued job cleanup failed: %s", exc)
+            return 0
+
     def _quarantine_reason(self, job_id: str) -> str:
         getter = getattr(self._dispatch, "job_quarantine_reason", None)
         if getter is None:

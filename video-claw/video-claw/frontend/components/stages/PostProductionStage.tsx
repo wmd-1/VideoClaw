@@ -162,7 +162,7 @@ export default function PostProductionStage({ state, onConfirm, onIntervene, onE
         {state.status === 'completed' && videosToDisplay.length === 0 && (
           <div className="flex flex-col items-center justify-center py-20 text-gray-400">
             <Film className="w-12 h-12 mb-3" />
-            <div className="text-sm">视频合成完成</div>
+            <div className="text-sm">尚未生成成片，请点击「重新生成」</div>
           </div>
         )}
 

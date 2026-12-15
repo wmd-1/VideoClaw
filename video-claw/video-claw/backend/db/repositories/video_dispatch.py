@@ -921,6 +921,32 @@ class VideoDispatchRepo:
                 )
                 return list(cur.fetchall())
 
+    def queued_job_ids(
+        self, *, owner: str, source_id: str, keep_execution_id: Optional[str] = None
+    ) -> List[str]:
+        """返回该 owner+来源下仍处于 queued（从未派发、未占槽）的作业。
+
+        传入 ``keep_execution_id`` 时保留该执行自己的排队作业，只返回其它（过期）执行的作业。
+        """
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                if keep_execution_id:
+                    cur.execute(
+                        "SELECT job_id FROM video_dispatch_jobs "
+                        "WHERE owner = %s AND source_id = %s AND state = 'queued' "
+                        "AND execution_id IS DISTINCT FROM %s "
+                        "ORDER BY accepted_at NULLS FIRST, job_id",
+                        (str(owner), str(source_id), str(keep_execution_id)),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT job_id FROM video_dispatch_jobs "
+                        "WHERE owner = %s AND source_id = %s AND state = 'queued' "
+                        "ORDER BY accepted_at NULLS FIRST, job_id",
+                        (str(owner), str(source_id)),
+                    )
+                return [str(row["job_id"]) for row in cur.fetchall()]
+
     def inflight_item_ids(self, *, owner: str, source_id: str) -> set[str]:
         """返回该 owner+来源下仍有未终态作业的 item_id 集合。
 

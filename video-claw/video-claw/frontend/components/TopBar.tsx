@@ -94,10 +94,27 @@ export function useEnabledStagesResult(): EnabledStagesResult {
   useEffect(() => {
     if (cachedEnabledStages && cachedEnabledStagesReady) return;
     let cancelled = false;
-    fetchEnabledStagesResult().then(next => {
-      if (!cancelled) setResult(next);
-    });
-    return () => { cancelled = true; };
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let attempt = 0;
+    const load = () => {
+      fetchEnabledStagesResult().then(next => {
+        if (cancelled) return;
+        setResult(next);
+        if (next.ready) return;
+        // 接口失败/抖动时不能等 60s 负缓存或无休止地停在未就绪：按指数退避自动重试。
+        attempt += 1;
+        const delay = Math.min(15000, 1000 * 2 ** Math.min(attempt, 4));
+        retryTimer = setTimeout(() => {
+          negativeCacheUntil = 0;
+          load();
+        }, delay);
+      });
+    };
+    load();
+    return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+    };
   }, []);
   return result;
 }

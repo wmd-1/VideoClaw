@@ -388,6 +388,67 @@ def test_post_production_completes_only_with_a_real_final_video(monkeypatch):
     ) is False
 
 
+def test_full_rerun_hides_previous_item_failures_while_running(monkeypatch):
+    """出错后重试：运行中刷新应看到 running/启动中，上一轮失败条目标记已清理（保留资产）。"""
+    import threading
+
+    sid = _new_session()
+    _use_agent(monkeypatch, WorkflowStage.CHARACTER_DESIGN, _character_agent(b"first"))
+    _run(WorkflowStage.CHARACTER_DESIGN, sid)
+    public = workflow_engine.get_state(sid).artifacts["character_design"]["characters"][0]["selected"]
+
+    def seed_failed(state):
+        characters = state.artifacts["character_design"]["characters"]
+        # done 条目即使带诊断 error 也不应在重跑开始时被清掉
+        characters[0].update({"error": "保留诊断", "error_type": "diag"})
+        characters.append({
+            "id": "c2", "name": "配角", "description": "配角", "selected": "", "versions": [],
+            "status": "failed", "error": "旧错误", "error_type": "model_unavailable",
+        })
+
+    workflow_engine._mutate(sid, seed_failed)
+    started = threading.Event()
+    release = threading.Event()
+
+    def hanging(_agent, _input, _intervention):
+        started.set()
+        release.wait(10)
+        return {"payload": {"characters": [], "settings": []}, "stage_completed": True}
+
+    _use_agent(monkeypatch, WorkflowStage.CHARACTER_DESIGN, hanging)
+    holder: dict = {}
+
+    def run() -> None:
+        try:
+            state = workflow_engine.get_state(sid)
+            holder["result"] = asyncio.run(
+                workflow_engine.execute_stage(state, WorkflowStage.CHARACTER_DESIGN, {})
+            )
+        except Exception as exc:  # noqa: BLE001
+            holder["error"] = exc
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert started.wait(5)
+    snap = workflow_engine.get_status_snapshot(sid)
+    assert snap["status"]["character_design"] == "running"
+    assert snap["stage_progress"]["character_design"]["message"] == "启动中..."
+    assert not snap.get("error")
+    characters = {item["id"]: item for item in snap["artifacts"]["character_design"]["characters"]}
+    # 失败条目：清除旧错误标记并回到 pending（保留选中与版本）
+    failed_clip = characters["c2"]
+    assert failed_clip["status"] == "pending"
+    assert "error" not in failed_clip and "error_type" not in failed_clip
+    # 成功条目：不无条件清掉其诊断字段
+    done_clip = characters["c1"]
+    assert done_clip["status"] == "done"
+    assert done_clip["error"] == "保留诊断" and done_clip["error_type"] == "diag"
+    assert done_clip["selected"] == public and done_clip["versions"] == [public]
+    release.set()
+    thread.join(10)
+    assert not thread.is_alive()
+
+
 # ── 14.3 item events → execution layer, restart preview ─────
 def test_item_events_commit_to_execution_layer_before_being_forwarded(monkeypatch):
     sid = _new_session()
