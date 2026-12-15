@@ -538,6 +538,11 @@ class QuarantineReleaseSafeRequest(BaseModel):
     confirmed: bool = False
 
 
+class QuarantineReleaseAllRequest(BaseModel):
+    reason: str = ""
+    confirmed: bool = False
+
+
 class ForceReleaseAllRequest(BaseModel):
     reason: str = Field(default="管理员强制释放全部视频任务", max_length=500)
     confirmed: bool = False
@@ -704,6 +709,60 @@ async def release_safe_quarantine(
                 released.append(result)
         _log_pool_admin(
             "release_quarantine_safe", user, "quarantine",
+            released=len(released), skipped=len(skipped),
+            skipped_reasons=_reason_histogram(skipped) or "-",
+        )
+        return {"released": released, "skipped": skipped}
+
+
+@router.post("/api/video/resources/quarantine/release-all")
+async def release_all_quarantine(
+    req: QuarantineReleaseAllRequest,
+    user: CurrentUser = Depends(require_admin),
+):
+    """批量释放全部隔离槽（含带远端 job id / unknown 的槽，需显式确认；不动非隔离活动槽）。"""
+    from db.repositories.video_dispatch import QuarantineReleaseConflict
+
+    with _admin_action("release_quarantine_all", user, "quarantine"):
+        if not req.confirmed:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "confirmation_required", "reason": "批量释放全部隔离槽必须显式确认"},
+            )
+        repo = VideoDispatchRepo()
+        reason = str(req.reason or "").strip() or "管理员批量释放全部隔离槽"
+        released = []
+        skipped = []
+        for row in repo.list_quarantined():
+            resource_key = str(row.get("resource_key") or "")
+            attempt_id = row.get("active_attempt_id")
+            remote_job_id = str(row.get("remote_job_id") or "") or None
+            submission_state = str(row.get("submission_state") or "") or None
+            if attempt_id and not submission_state:
+                skipped.append({
+                    "resource_key": resource_key,
+                    "reason": "submission_state_missing",
+                })
+                continue
+            try:
+                result = repo.release_quarantine(
+                    resource_key=resource_key,
+                    released_by=str(user.login),
+                    reason=reason,
+                    expected_attempt_id=attempt_id,
+                    expected_remote_job_id=remote_job_id,
+                    expected_submission_state=submission_state if attempt_id else None,
+                    force=True,
+                )
+            except QuarantineReleaseConflict as exc:
+                skipped.append({"resource_key": resource_key, "reason": exc.code})
+                continue
+            if result is None:
+                skipped.append({"resource_key": resource_key, "reason": "not_found"})
+            else:
+                released.append(result)
+        _log_pool_admin(
+            "release_quarantine_all", user, "quarantine",
             released=len(released), skipped=len(skipped),
             skipped_reasons=_reason_histogram(skipped) or "-",
         )

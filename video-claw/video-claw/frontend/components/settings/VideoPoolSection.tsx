@@ -185,6 +185,40 @@ export default function VideoPoolSection({ isAdmin }: { isAdmin: boolean }) {
     }
   };
 
+  const releaseAllSlots = async () => {
+    const quarantined = diagnostics?.quarantined || [];
+    if (!quarantined.length) return;
+    const withRemote = quarantined.filter(item => item.remote_job_id).length;
+    if (!window.confirm(
+      `释放全部 ${quarantined.length} 个隔离槽？\n其中 ${withRemote} 个仍带远端 job id，释放不会停止远端任务，需要时可重启远端模型服务；非隔离的活动槽不受影响。`
+    )) return;
+    setBusy('release-all');
+    setError('');
+    setMessage('');
+    try {
+      const resp = await apiFetch('/api/video/resources/quarantine/release-all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          confirmed: true,
+          reason: '管理员在设置页释放所有隔离槽',
+        }),
+      });
+      if (!resp.ok) {
+        const detail = await resp.json().catch(() => ({}));
+        const reason = typeof detail?.detail === 'object' ? detail.detail?.reason : detail?.detail;
+        throw new Error(reason || '释放所有隔离槽失败');
+      }
+      const data = await resp.json();
+      setMessage(`已释放 ${data.released?.length || 0} 个隔离槽，跳过 ${data.skipped?.length || 0} 个`);
+      await load();
+    } catch (e: unknown) {
+      setError((e as Error)?.message || '释放所有隔离槽失败');
+    } finally {
+      setBusy('');
+    }
+  };
+
   const forceReleaseAll = async () => {
     const active = diagnostics?.active_slots?.length || 0;
     const quarantined = diagnostics?.quarantined?.length || 0;
@@ -313,6 +347,16 @@ export default function VideoPoolSection({ isAdmin }: { isAdmin: boolean }) {
                 <span>
                   诊断：活动槽 {diagnostics.active_slots?.length || 0} · 隔离槽 {diagnostics.quarantined?.length || 0} · 在途 {diagnostics.inflight || 0} · 删除中来源 {diagnostics.deleting_sources?.length || 0}
                 </span>
+                {isAdmin && (
+                  <button
+                    type="button"
+                    disabled={!!busy || !(diagnostics.quarantined || []).length}
+                    onClick={() => void releaseAllSlots()}
+                    className="inline-flex items-center gap-1 rounded bg-white px-2 py-1 text-[10px] text-red-700 disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3 w-3" />释放所有隔离槽
+                  </button>
+                )}
                 {isAdmin && (diagnostics.quarantined || []).some(item => !item.remote_job_id && item.submission_state === 'prepared') && (
                   <button
                     type="button"

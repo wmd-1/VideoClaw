@@ -890,6 +890,77 @@ def test_release_safe_rechecks_state_after_stale_prepared_snapshot(client, monke
     assert repo.get_attempt(attempt["attempt_id"])["submission_state"] == "submitting"
 
 
+def test_release_all_quarantine_releases_quarantined_only(client):
+    """释放所有隔离槽：强制释放隔离槽（含 unknown/remote），不动非隔离活动槽。"""
+    repo = VideoDispatchRepo()
+    owner = make_owner_key(f"all-release-{uuid.uuid4().hex[:8]}")
+    suffix = uuid.uuid4().hex[:6]
+
+    def make_attempt(resource_key: str, state: str):
+        job = repo.enqueue_batch(
+            owner=owner, batch_id=resource_key,
+            jobs=[{
+                "request_key": resource_key, "item_id": "seg", "source_kind": "workflow",
+                "execution_id": f"exec-{resource_key}", "dispatch_mode": "auto", "profile_id": "p1",
+                "snapshot_json": {"prompt": "demo"},
+            }],
+        ).jobs[0]
+        attempt = repo.reserve(
+            job_id=job["job_id"], resource_key=resource_key,
+            instance_id="i-all-release", boot_id="boot-all-release",
+        )
+        if state == "unknown":
+            repo.mark_attempt_unknown(attempt_id=attempt["attempt_id"], reason="test")
+            repo.quarantine_slot(
+                resource_key=resource_key, reason="submission_unknown", only_with_attempt=True
+            )
+        elif state == "remote":
+            repo.record_submitted(attempt_id=attempt["attempt_id"], remote_job_id="remote-all")
+            repo.quarantine_slot(
+                resource_key=resource_key, reason="engine_drain_unconfirmed", only_with_attempt=True
+            )
+        return job, attempt
+
+    active_key = f"gpu-all-active-{suffix}"
+    unknown_key = f"gpu-all-unknown-{suffix}"
+    remote_key = f"gpu-all-remote-{suffix}"
+    active_job, active_attempt = make_attempt(active_key, "active")
+    unknown_job, unknown_attempt = make_attempt(unknown_key, "unknown")
+    remote_job, remote_attempt = make_attempt(remote_key, "remote")
+    admin = {"X-User-Login-Name": "admin"}
+
+    denied = client.post(
+        "/api/video/resources/quarantine/release-all",
+        json={"confirmed": False}, headers=admin,
+    )
+    assert denied.status_code == 400
+    forbidden = client.post(
+        "/api/video/resources/quarantine/release-all",
+        json={"confirmed": True}, headers={"X-User-Login-Name": "owner"},
+    )
+    assert forbidden.status_code == 403
+
+    result = client.post(
+        "/api/video/resources/quarantine/release-all",
+        json={"confirmed": True, "reason": "测试释放全部隔离槽"}, headers=admin,
+    )
+    assert result.status_code == 200, result.text
+    payload = result.json()
+    released_keys = {item["resource_key"] for item in payload["released"]}
+    assert {unknown_key, remote_key} <= released_keys
+    assert payload["skipped"] == []
+    # 隔离槽均已释放并终结
+    assert repo.get_attempt(unknown_attempt["attempt_id"])["submission_state"] == "terminal"
+    assert repo.get_attempt(remote_attempt["attempt_id"])["submission_state"] == "terminal"
+    assert repo.get_job(unknown_job["job_id"])["state"] == "failed"
+    assert repo.get_job(remote_job["job_id"])["state"] == "failed"
+    # 非隔离活动槽不受影响
+    assert repo.get_attempt(active_attempt["attempt_id"])["submission_state"] == "prepared"
+    assert repo.get_job(active_job["job_id"])["state"] == "reserved"
+    assert repo.count_inflight() == 1
+    assert active_key not in repo.quarantined_resource_keys()
+
+
 def test_job_cancel_is_owner_scoped(client, monkeypatch):
     from types import SimpleNamespace
 
