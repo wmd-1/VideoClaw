@@ -359,6 +359,16 @@ def test_short_story_sentences_are_not_deleted():
     # 带元信息标签的说明行即使以句号结尾，仍然交给模型决定
     assert script_cleaning._non_content_allowed("出品方：某某银行某某支行，仅供内部培训使用。") is True
     assert script_cleaning._non_content_allowed("温馨提示：本片由某某银行出品。") is True
+    # 带语气说明的说话行同样认得出说话人，不能被改成画面描述
+    assert script_cleaning._is_spoken_line("老板（犹豫）：他转过身。", ["老板"]) is True
+    result = script_cleaning.clean_script("老板（犹豫）：他转过身。\n客户经理：“请问需要办理什么业务？”")
+    applied = script_cleaning.apply_model_decisions(
+        result, [{"line": 0, "kind": "scene_desc"}], character_names=[{"name": "老板"}],
+    )
+    assert result.line_info[0]["kind"] != "scene_desc"
+    # 行首标签以「单位」「背景」等说明性词结尾的说明行，同样交给模型决定
+    assert script_cleaning._non_content_allowed("协助单位：某某银行某某支行。") is True
+    assert script_cleaning._non_content_allowed("项目背景：本片用于展示柜台债业务的推广成果。") is True
 
 
 def test_year_caption_is_not_a_shot_heading():
