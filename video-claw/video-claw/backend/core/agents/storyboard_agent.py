@@ -235,8 +235,22 @@ class StoryboardAgent(AgentInterface):
     # 剧本自带的镜头标题（如「【0—4秒｜中景】」）：不单独成单元；时间范围作为其后续内容的参考时长，
     # 分隔符后的内容是对镜头的要求，一并挂到其后的正文单元上。
     _SHOT_HEADING_RE = re.compile(
-        r"^\s*[【\[]\s*(\d+)\s*(?:s|S|秒)?\s*[—\-–~至到]\s*(\d+)\s*(?:s|S|秒)?\s*([^】\]]{0,40}?)\s*[】\]]\s*$"
+        r"^\s*[【\[]\s*(?P<start>\d+)\s*(?P<unit_start>s|S|秒)?\s*[—\-–~至到]\s*(?P<end>\d+)\s*(?P<unit_end>s|S|秒)?\s*"
+        r"(?P<rest>[^】\]]{0,40}?)\s*[】\]]\s*$"
     )
+
+    @classmethod
+    def _match_shot_heading(cls, text: str):
+        """带括号的时间范围标题：时间范围带「秒/s」单位，或其后有「｜」分隔的镜头要求。
+
+        「【1998-2005年 业务发展历程】」这类年份说明不是镜头标题。
+        """
+        match = cls._SHOT_HEADING_RE.match(str(text or ""))
+        if not match:
+            return None
+        if match.group("unit_start") or match.group("unit_end") or re.search(r"[|｜]", match.group("rest") or ""):
+            return match
+        return None
 
     @staticmethod
     def _shot_hint(text: str) -> str:
@@ -981,11 +995,11 @@ class StoryboardAgent(AgentInterface):
                 continue
             # 剧本自带的镜头标题（「【0—4秒｜中景】」）：不单独成单元。时间范围作为其后续内容的
             # 参考时长，分隔符后的镜头要求挂到其后的正文单元上。
-            heading_match = cls._SHOT_HEADING_RE.match(stripped)
+            heading_match = cls._match_shot_heading(stripped)
             if (annotation and annotation.get("type") == "shot_heading") or heading_match:
                 pending_shot_hint = str(
                     (annotation or {}).get("shot_hint")
-                    or (cls._shot_hint(heading_match.group(3)) if heading_match else "")
+                    or (cls._shot_hint(heading_match.group("rest")) if heading_match else "")
                     or ""
                 )
                 try:
@@ -993,7 +1007,7 @@ class StoryboardAgent(AgentInterface):
                 except (TypeError, ValueError):
                     heading_seconds = 0
                 if not heading_seconds and heading_match:
-                    heading_seconds = max(0, int(heading_match.group(2)) - int(heading_match.group(1)))
+                    heading_seconds = max(0, int(heading_match.group("end")) - int(heading_match.group("start")))
                 if heading_seconds:
                     block_timecode, block_key = heading_seconds, block_key + 1
                 annotated_lines.append(line)

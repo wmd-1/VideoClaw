@@ -6,6 +6,7 @@
 """
 import asyncio
 import json
+import re
 
 from core import script_cleaning
 from core.script_cleaning import _covers_line
@@ -338,6 +339,67 @@ def test_model_scene_desc_attaches_picture_to_the_next_unit():
     assert units[0]["visual_context"] == picture
 
 
+def test_short_story_sentences_are_not_deleted():
+    # 以句号结尾的短句也是剧情内容：不因为字数少就交给模型删除
+    for sentence in ("他转过身。", "镜头缓缓推近。"):
+        assert script_cleaning._non_content_allowed(sentence) is False
+    result = script_cleaning.clean_script("他转过身。\n老板：“订单越来越多。”")
+    applied = script_cleaning.apply_model_decisions(result, [{"line": 0, "kind": "non_content"}])
+    assert applied["removed"] == 0
+    assert "他转过身。" in result.clean_lines
+
+
+def test_year_caption_is_not_a_shot_heading():
+    # 「【1998-2005年 业务发展历程】」是年份说明，不是带时间范围的镜头标题
+    result = script_cleaning.clean_script("【1998-2005年 业务发展历程】\n旁白：这些年业务稳步发展。")
+    assert "【1998-2005年 业务发展历程】" in result.clean_lines
+    assert not any(info.get("block_timecode") for info in result.line_info.values())
+    units = _annotate(["【1998-2005年 业务发展历程】", "旁白：这些年业务稳步发展。"])
+    assert units[0]["text"].startswith("【1998-2005年")
+
+
+def test_heading_without_separator_needs_seconds_unit():
+    # 没有分隔符的标题必须带「秒」才算镜头标题：「【166-190秒 收官升华·展望未来】」
+    result = script_cleaning.clean_script("【166-190秒 收官升华·展望未来】\n银行大楼远景，大气收尾。")
+    assert "【166-190秒" not in result.clean_lines
+    assert (result.line_info[0]["block_timecode"], result.line_info[0]["shot_hint"]) == (24, "收官升华·展望未来")
+    # 没有行标注的正文同样识别
+    units = _annotate(["【166-190秒 收官升华·展望未来】", "画面：银行大楼远景。", "旁白：以柜台债为切入点。"])
+    assert (units[0]["shot_hint"], units[0]["block_timecode"]) == ("收官升华·展望未来", 24)
+
+
+def test_long_lines_without_sentence_end_follow_character_ratio():
+    # 没有句读的长行可以由模型删除；要删除的字数超过正文一半时整体回退
+    first = "镜头缓缓推近银行总部大楼的玻璃幕墙"
+    second = "画面切换到会议室里的投影屏幕"
+    result = script_cleaning.clean_script(
+        first + "\n" + second + "\n旁白：丽水分行搭建省行指导、分行统筹、专人执行三级联动体系，通过周例会与月度复盘形成闭环管理。"
+    )
+    applied = script_cleaning.apply_model_decisions(result, [{"line": 0, "kind": "non_content"}])
+    assert applied["removed"] == 1
+    assert first not in result.clean_lines and second in result.clean_lines
+    result = script_cleaning.clean_script(first + "\n" + second)
+    applied = script_cleaning.apply_model_decisions(result, [
+        {"line": 0, "kind": "non_content"}, {"line": 1, "kind": "non_content"},
+    ])
+    assert applied["applied"] is False and applied["reason"] == "too_many_non_content"
+
+
+def test_scene_desc_keeps_action_duration_on_next_unit():
+    # 被改判为画面描述的行不单独成镜头，但它的动作时长并入后面的旁白单元，画面文字也一起交给分镜
+    picture = "大型会议室全景，团队端坐研讨、投屏展示债券市场行情、同业数据、业务短板，大家记录讨论。"
+    result = script_cleaning.clean_script(picture + "\n旁白：采用三级联动。")
+    script_cleaning.apply_model_decisions(result, [{"line": 0, "kind": "scene_desc", "duration": 0}])
+    annotations = [
+        {"line": pos, "type": info["kind"], "speaker": info.get("speaker", "")}
+        for pos, info in result.line_info.items()
+    ]
+    units = _annotate(result.clean_lines, annotations)
+    assert len(units) == 1
+    assert units[0]["visual_context"] == picture
+    assert units[0]["duration"] >= SB._action_seconds(picture)
+
+
 def test_same_as_narration_caption_uses_narration_text():
     # 「字幕：同旁白」：字幕内容是旁白原文；旁白被拆成几段时，每一段带上自己那部分字幕
     narration = "旁白：" + "丽水分行搭建省行指导、分行统筹、专人执行三级联动体系，通过周例会与月度复盘形成闭环管理。" * 2
@@ -421,6 +483,150 @@ STRUCTURAL_SCRIPT = "\n".join([
     "旁白：丽水分行采用三级联动下沉县域市场。",
     "",
 ])
+
+# 分镜式上传剧本：取自会话 1797300500313 的原始剧本，分行名称已脱敏，旁白有精简，
+# 标题、章节名、时间段标题与标签行的写法保持原样（共 7 个时间段标题）。
+STORYBOARD_STYLE_SCRIPT = "\n".join([
+    "柜台债业务竞赛宣传视频脚本（2分50秒 ）",
+    "",
+    "一、视频整体定位",
+    "风格：宏大纪实、专业稳健、一线实干、团队攻坚",
+    "时长：2分50秒",
+    "主线：观大势 → 定策略 → 走出去拓客 → 沉下来服务",
+    "二、完整分镜脚本（含画面+旁白+字幕+时长）",
+    "【0-20秒 开篇·观大势 立格局｜大场景开篇】",
+    "画面（空旷大气大景）",
+    "清晨/白天银行总部大楼全景、玻璃幕墙光影、城市金融天际线空镜，镜头缓慢推进，高级空旷大气。",
+    "",
+    "旁白：",
+    "某分行搭建省行指导、分行统筹、专人执行三级联动体系。通过周例会、月度复盘形成闭环管理。",
+    "",
+    "字幕：同旁白",
+    "",
+    "【21-45秒 谋布局·集体研讨定策｜会议室研讨场景】",
+    "",
+    "画面",
+    "大型会议室全景，团队端坐研讨、投屏展示债券市场行情、同业数据、业务短板。",
+    "",
+    "旁白：",
+    "在具体做法上，某分行采用三级联动下沉县域市场，推动营销重心下沉县域。",
+    "",
+    "字幕：同旁白",
+    "",
+    "【46-75秒 走出去·实地走访拓客｜外拓核心场景】",
+    "",
+    "画面：",
+    "员工外出走访、驱车出行、上门拜访企业客户、同业机构对接、面对面沟通讲解。",
+    "",
+    "旁白：",
+    "推行“一户一策、一户一档”精准拓客，明确开户计划与责任分工。",
+    "字幕：同旁白",
+    "【76-105秒 精服务·一户一策攻坚｜精细化运营场景】",
+    "",
+    "画面",
+    "办公特写：梳理重点客户清单、更新客户台账、制作专属推介方案、电脑查看债市行情。",
+    "",
+    "旁白：",
+    "重点潜力客户建立台账，标记资金、久期、风险偏好，设定跟进节点。",
+    "字幕：同旁白",
+    "【106-135秒 强练兵·团队互学共进｜经验分享场景】",
+    "",
+    "画面",
+    "小组围坐交流、员工轮流分享营销案例、复盘失败问题、交流拓客技巧。",
+    "",
+    "旁白：",
+    "关键人分层走访，打通决策链路，分管行长层面争取战略共识。",
+    "字幕：同旁白",
+    "【136-165秒 破难题·实干取得实效｜成果展示场景】",
+    "",
+    "画面",
+    "业务系统成交记录、数据增长动态图、台账资料特写、团队认真办公。",
+    "",
+    "旁白：最后，通过跨条线协同，输出综合金融服务包。",
+    "",
+    "字幕：同旁白",
+    "【166-190秒 收官升华·展望未来】",
+    "",
+    "画面",
+    "银行大楼远景、团队并肩远景、阳光氛围感镜头，画面逐渐柔和、大气收尾。",
+    "",
+    "旁白：以柜台债为切入点，构建综合生态。",
+    "",
+    "字幕：同旁白",
+    "",
+])
+
+
+def _stub_cleaning_decisions(prompt):
+    """按真实模型对这类剧本的判断，为清洗提示词里的每一行生成裁决。"""
+    decisions = []
+    for number, text in re.findall(r"^\s*(\d+)\s*\|\s*(.+)$", prompt, flags=re.M):
+        position, text = int(number), text.strip()
+        if text.startswith(("一、", "主线：", "画面（")):
+            decisions.append({"line": position, "kind": "non_content"})
+        elif text.startswith("旁白："):
+            decisions.append({
+                "line": position, "kind": "narration", "spoken_text": text.split("：", 1)[1],
+                "action_text": "", "duration": 5,
+            })
+        elif text.startswith("字幕："):
+            decisions.append({"line": position, "kind": "caption", "spoken_text": "", "action_text": text, "duration": 0})
+        else:
+            decisions.append({"line": position, "kind": "scene_desc", "duration": 0})
+    return json.dumps(decisions, ensure_ascii=False)
+
+
+def test_storyboard_style_script_is_cleaned_end_to_end(monkeypatch):
+    """分镜式上传剧本走真实导入管线（模型打桩）：标题类行清干净，分镜拿到每段的画面与镜头要求。"""
+    import models.llm_client as llm_client
+    from core.agents.script_agent import ScriptWriterAgent
+    from models.file_reader import FileReader
+
+    agent = ScriptWriterAgent()
+    meta_reply = json.dumps({
+        "title": "柜台债业务竞赛宣传视频", "logline": "", "genre": [], "mood": "", "film_type": "介绍",
+        "subject_mode": "人物故事", "characters": [{"name": "旁白"}], "settings": [],
+    }, ensure_ascii=False)
+
+    def fake_query(llm, prompt, *args):
+        return _stub_cleaning_decisions(prompt) if "剧本清洗与时长估算助手" in prompt else meta_reply
+
+    monkeypatch.setattr(agent, "_resolve_uploaded_document", lambda path, owner: "/tmp/probe.txt")
+    monkeypatch.setattr(FileReader, "extract_text", staticmethod(lambda path: STORYBOARD_STYLE_SCRIPT))
+    monkeypatch.setattr(llm_client, "LLM", lambda: object())
+    monkeypatch.setattr(agent, "_cancellable_query", fake_query)
+    monkeypatch.setattr(agent, "_save_result", lambda *args, **kwargs: None)
+
+    artifact = asyncio.run(agent._run_import_script({
+        "session_id": "s-style", "llm_model": "m1", "_session_owner": "alice",
+        "_session_meta": {"file_path": "probe.txt", "language": "zh", "target_duration_seconds": 120},
+    }))["payload"]
+
+    meta = artifact["meta"]
+    text = meta["original_text"]
+    for leftover in ("宣传视频脚本", "视频整体定位", "完整分镜脚本", "风格：", "主线：", "【0-20秒", "【166-190秒"):
+        assert leftover not in text, leftover
+    assert not any(line.strip() in ("画面", "画面：", "画面（空旷大气大景）") for line in text.split("\n"))
+    assert meta["import_summary"].get("model_rejected") == []
+
+    characters = [item for item in artifact["characters"] if isinstance(item, dict)]
+    _, units = SB._annotate_episode_script(
+        artifact["episodes"][0]["content"], characters, [],
+        annotations=artifact["line_annotations"], scene_spans=artifact["scene_spans"],
+        line_offset=0, baseline_line_count=len(text.split("\n")),
+    )
+    # 7 个时间段标题都不在正文里，但每段的时间范围与镜头要求都交给了分镜
+    assert [unit["shot_hint"] for unit in units if unit["shot_hint"]] == [
+        "大场景开篇", "会议室研讨场景", "外拓核心场景", "精细化运营场景",
+        "经验分享场景", "成果展示场景", "收官升华·展望未来",
+    ]
+    assert sorted({unit["block_timecode"] for unit in units if unit.get("block_timecode")}) == [20, 24, 29]
+    # 没有前缀的画面描述与旁白同步呈现
+    assert sum(1 for unit in units if unit.get("visual_context")) == 7
+    # 「字幕：同旁白」使用旁白原文
+    captions = [overlay["text"] for unit in units for overlay in unit.get("overlays") or []]
+    assert captions and all("同旁白" not in caption for caption in captions)
+    assert not any(re.search(r"视频整体定位|完整分镜脚本|【\d+-\d+秒", unit["text"]) for unit in units)
 
 
 def test_real_import_pipeline_hands_every_visual_line_to_storyboard(monkeypatch):

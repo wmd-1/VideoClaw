@@ -102,8 +102,23 @@ _TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?[\s:\-|—]+\|?\s*$")
 # 剧本自带的镜头或段落标题（如「【0—4秒｜中景】」「【0-20秒 开篇·观大势｜大场景开篇】」「[4-9s | 双人镜头]」）。
 # 这类行是剧本的分段与镜头设计，不留在正文里；时间范围与镜头要求挂到其后第一行正文上。
 _SHOT_HEADING_RE = re.compile(
-    r"^\s*[【\[]\s*(\d+)\s*(?:s|S|秒)?\s*[—\-–~至到]\s*(\d+)\s*(?:s|S|秒)?\s*([^】\]]{0,40}?)\s*[】\]]\s*$"
+    r"^\s*[【\[]\s*(?P<start>\d+)\s*(?P<unit_start>s|S|秒)?\s*[—\-–~至到]\s*(?P<end>\d+)\s*(?P<unit_end>s|S|秒)?\s*"
+    r"(?P<rest>[^】\]]{0,40}?)\s*[】\]]\s*$"
 )
+
+
+def _match_shot_heading(text: str):
+    """匹配带括号的时间范围标题。
+
+    时间范围必须带「秒/s」单位，或者其后有「｜」分隔的镜头要求；
+    「【1998-2005年 业务发展历程】」这类年份说明不是镜头标题。
+    """
+    match = _SHOT_HEADING_RE.match(str(text or ""))
+    if not match:
+        return None
+    if match.group("unit_start") or match.group("unit_end") or re.search(r"[|｜]", match.group("rest") or ""):
+        return match
+    return None
 # 「二、完整分镜脚本（含画面+旁白+字幕+时长）」这类章节标题不是剧情内容。
 _SECTION_HEADING_RE = re.compile(
     r"^\s*(?:#\s*)?(?:\*\*)?[一二三四五六七八九十百\d]{1,3}\s*[、.．]\s*[^。！？\n]{0,30}"
@@ -486,13 +501,13 @@ def clean_script(raw_text: str) -> CleaningResult:
             result.removed(line_no, stripped, "meta", "元信息行")
             continue
 
-                # 剧本自带的镜头或段落标题：不留在正文里，时间范围与镜头要求挂到其后第一行正文上。
-        shot_heading = _SHOT_HEADING_RE.match(stripped)
+        # 剧本自带的镜头或段落标题：不留在正文里，时间范围与镜头要求挂到其后第一行正文上。
+        shot_heading = _match_shot_heading(stripped)
         if shot_heading:
-            heading_start, heading_end = int(shot_heading.group(1)), int(shot_heading.group(2))
+            heading_start, heading_end = int(shot_heading.group("start")), int(shot_heading.group("end"))
             if heading_end > heading_start:
                 result.pending_heading["block_timecode"] = heading_end - heading_start
-            shot_hint = _shot_hint(shot_heading.group(3))
+            shot_hint = _shot_hint(shot_heading.group("rest"))
             if shot_hint:
                 result.pending_heading["shot_hint"] = shot_hint
             result.removed(line_no, stripped, "shot_heading", "镜头或段落标题（时间范围与镜头要求已交给分镜）")
@@ -612,7 +627,8 @@ _OVERLAY_MODEL_KINDS = {"caption", "ui_text"}
 # 模型判为「非正文」的行能否删除，以模型的判断为主；规则只拦下明显的剧情内容。
 # 下面这些写法是标题、章节名或说明，交给模型决定。
 _NOTE_LINE_RE = re.compile(
-    r"^\s*(?:\*\*)?(?:注|备注|说明|提示|提醒|建议|总结|以上|以下|希望|如需|如果需要|这个剧本|本剧本|温馨提示|导演|拍摄)"
+    r"^\s*(?:\*\*)?(?:注|备注|说明|提示|提醒|建议|总结|以上|以下|希望|如需|如果需要|这个剧本|本剧本|温馨提示|导演|拍摄"
+    r"|仅供|谢谢|感谢|版权|未经|禁止|转载)"
 )
 _LABEL_PREFIX_RE = re.compile(r"^\s*(?:\*\*)?[^：:\s，,。！？]{1,10}(?:\*\*)?\s*[：]")
 # 剧情标签：带这些标签的行是剧本对画面、声音或台词的要求，模型判为非正文时一律不删除。
@@ -641,15 +657,12 @@ def _is_spoken_line(text: str) -> bool:
 def _non_content_allowed(text: str) -> bool:
     """模型判为非正文的行能否删除。
 
-    带剧情标签的行、以句号等结尾的完整句子是剧情内容（动作、画面描述），不交给模型删除；
-    标题、章节名、说明和很短的行以模型的判断为准。
+    带剧情标签的行、说话行、以句号等标点结尾的完整句子是剧情内容（动作、画面描述），
+    不论长短都不交给模型删除；标题、章节名、说明和没有句读的短行以模型的判断为准。
     """
     value = str(text or "")
     if _STORY_LABEL_RE.match(value) or _is_spoken_line(value):
         return False
-    visible = re.sub(r"\s+", "", value)
-    if len(visible) <= 15:
-        return True
     if _NOTE_LINE_RE.match(value) or _LABEL_PREFIX_RE.match(value) or _HEADING_LIKE_RE.match(value):
         return True
     return not _SENTENCE_END_RE.search(value.rstrip())

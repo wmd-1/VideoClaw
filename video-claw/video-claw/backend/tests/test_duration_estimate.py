@@ -105,13 +105,14 @@ def test_tail_comment_only_at_tail():
 
 
 def test_model_non_content_is_written_to_summary():
-    result = script_cleaning.clean_script("第一句话。\n第二句话。\n第三句话。")
+    # 「【过渡标题】」是标题类短行：模型判为非正文时删除，并写进导入摘要
+    result = script_cleaning.clean_script("第一句话。\n【过渡标题】\n第三句话。")
     script_cleaning.apply_model_decisions(result, [
         {"line": 1, "kind": "non_content"},
         {"line": 0, "kind": "action", "spoken_text": "", "action_text": "第一句话。", "duration": 2},
     ])
     removed = result.summary["removed"]
-    assert any(item["kind"] == "non_content" and item["text"] == "第二句话。" for item in removed)
+    assert any(item["kind"] == "non_content" and item["text"] == "【过渡标题】" for item in removed)
 
 
 def test_extended_duration_labels():

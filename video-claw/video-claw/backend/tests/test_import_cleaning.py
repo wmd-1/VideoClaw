@@ -144,7 +144,7 @@ def test_model_decisions_guardrails():
 
 def test_model_non_content_majority_falls_back():
     # 模型要删掉的字数超过正文的一半：整体回退，一行都不删
-    text = "\n".join([f"第{i}句话。" for i in range(4)])
+    text = "\n".join([f"【第{i}段】" for i in range(4)])
     result = _clean(text)
     decisions = [{"line": i, "kind": "non_content"} for i in range(4)]
     applied = script_cleaning.apply_model_decisions(result, decisions)
@@ -154,7 +154,7 @@ def test_model_non_content_majority_falls_back():
 
 
 def test_model_non_content_single_line_is_dropped_and_remapped():
-    result = _clean("第一句话。\n第二句话。\n第三句话。")
+    result = _clean("第一句话。\n【过渡标题】\n第三句话。")
     applied = script_cleaning.apply_model_decisions(result, [
         {"line": 1, "kind": "non_content"},
         {"line": 0, "kind": "action", "spoken_text": "", "action_text": "第一句话。", "duration": 2},

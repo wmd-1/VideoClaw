@@ -11,7 +11,7 @@ Output ONLY a JSON array, no Markdown, no explanation. Each item:
 {{"line": 12, "kind": "dialogue|narration|action|scene_desc|caption|ui_text|non_content", "speaker": "name", "spoken_text": "verbatim spoken fragment", "action_text": "verbatim action fragment", "duration": 5, "reason": "short reason"}}
 
 Rules:
-1. spoken_text and action_text MUST be verbatim fragments of the original line (no rewriting, no additions or removals); together they MUST cover every non-whitespace character of the line. A leading "Name (tone):" belongs to action_text (it is the speaker prefix, not dialogue), and spoken_text contains only the text after the colon.
+1. spoken_text and action_text MUST be verbatim fragments of the original line (no rewriting, no additions or removals); together they MUST cover every non-whitespace character of the line (lines classified as scene_desc are the exception: their spoken_text and action_text are empty strings). A leading "Name (tone):" belongs to action_text (it is the speaker prefix, not dialogue), and spoken_text contains only the text after the colon.
 2. Spoken time is about 5 characters per second; action time is 3 seconds plus one second per 34 characters; take the larger value with a 2-second floor.
 3. Interface text (ui_text, such as on-screen buttons or report fields) is not read aloud: duration 0.
 4. Captions and sound-effect notes use kind caption with duration 0.
