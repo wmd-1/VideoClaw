@@ -80,6 +80,8 @@ class ConsumeIssue:
     target: ConsumeTarget
     reason: str  # missing_item | empty | missing | not_found | unavailable | invalid
     detail: str = ""
+    # 来源条目已索引的版本数：仅用于“未选中但有版本”时给出可操作的提示
+    versions: int = 0
 
     def as_dict(self, stage: str) -> Dict[str, Any]:
         """前端可定位的缺失描述（不含本地路径）。"""
@@ -107,7 +109,15 @@ class ConsumeIssue:
             use = _USE_LABELS.get(label, label)
             parts.append(f"本条目的{use}" if consumer == target.item_id else f"片段 {consumer} 的{use}")
         used_by = f"（用于{'、'.join(dict.fromkeys(parts))}）" if parts else ""
-        return f"{what} 的选中媒体{reason}{used_by}"
+        hint = ""
+        if self.reason == "empty" and self.versions > 0:
+            stage_label = _STAGE_LABELS.get(target.source_stage, target.source_stage)
+            kind = _CONTAINER_LABELS.get(target.container, target.container)
+            hint = (
+                f"；该{kind}已有 {self.versions} 个版本，"
+                f"请到「{stage_label}」卡片选择其一"
+            )
+        return f"{what} 的选中媒体{reason}{used_by}{hint}"
 
 
 class ConsumptionError(RuntimeError):
@@ -417,6 +427,23 @@ def _latest_version(versions: Any) -> str:
     return ""
 
 
+def _version_count(item: Dict[str, Any]) -> int:
+    """条目已索引版本数（与 `_latest_version` 同一版本条目形态）。"""
+    versions = item.get("versions") if isinstance(item, dict) else None
+    if not isinstance(versions, list):
+        return 0
+    count = 0
+    for entry in versions:
+        if isinstance(entry, str) and entry.strip():
+            count += 1
+        elif isinstance(entry, dict) and any(
+            isinstance(entry.get(name), str) and entry.get(name).strip()
+            for name in _VERSION_PATH_FIELDS
+        ):
+            count += 1
+    return count
+
+
 def _materialize_pinned(value: str, user: Any, reference_factory: Optional[Callable[[str, Any], Any]] = None) -> Tuple[Any, str]:
     """物化并对本地文件加 pin；pin 后文件被并发清理则重取一次。返回 (值, pin 身份)。
 
@@ -473,8 +500,9 @@ def materialize_stage_inputs(
     result = MaterializedInputs(runtime=runtime)
     required_issues: List[ConsumeIssue] = []
 
-    def fail(target: ConsumeTarget, reason: str, detail: str = "", *, explicit_value: bool = True) -> None:
-        issue = ConsumeIssue(target, reason, detail)
+    def fail(target: ConsumeTarget, reason: str, detail: str = "", *, explicit_value: bool = True,
+             versions: int = 0) -> None:
+        issue = ConsumeIssue(target, reason, detail, versions)
         (required_issues if target.required and explicit_value else result.optional_issues).append(issue)
 
     def resolve(value: str) -> Any:
@@ -499,7 +527,8 @@ def materialize_stage_inputs(
             if not value and target.fallback_versions:
                 value = _latest_version(source.get("versions"))
             if not value:
-                fail(target, "empty", explicit_value=target.require_value)
+                fail(target, "empty", explicit_value=target.require_value,
+                     versions=_version_count(source))
                 continue
             try:
                 item[target.field] = resolve(value)  # 保留 ResolvedMedia，禁止 str() 降级

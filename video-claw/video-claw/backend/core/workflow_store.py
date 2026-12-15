@@ -164,6 +164,20 @@ def pending_duration_policy_valid(art: Any, body_fingerprint: Optional[str] = No
     return pending.get("base_version") == body_fingerprint
 
 
+def post_production_has_final(art: Any) -> bool:
+    """后期阶段产物是否已有真实成片（空 final_videos / 空 final_video 占位不算）。"""
+    if not isinstance(art, dict):
+        return False
+    videos = art.get("final_videos")
+    if isinstance(videos, list) and any(
+        (isinstance(entry, dict) and str(entry.get("path") or "").strip())
+        or (isinstance(entry, str) and entry.strip())
+        for entry in videos
+    ):
+        return True
+    return bool(str(art.get("final_video") or "").strip())
+
+
 def artifact_has_pending(stage: str, art: Any, body_fingerprint: Optional[str] = None) -> bool:
     """完整性判据（与状态重算同口径）：True 表示仍有待处理条目，不能晋升为正式快照。"""
     if not isinstance(art, dict) or not art:
@@ -195,6 +209,8 @@ def artifact_has_pending(stage: str, art: Any, body_fingerprint: Optional[str] =
     if stage == "video_generation":
         clips = art.get("clips", [])
         return not clips or any(not c.get("selected") for c in clips if isinstance(c, dict))
+    if stage == "post_production":
+        return not post_production_has_final(art)
     return False
 
 
@@ -435,6 +451,7 @@ __all__ = [
     "PREVIEW_KEYS",
     "STAGE_MEDIA",
     "artifact_has_pending",
+    "post_production_has_final",
     "pending_duration_policy_valid",
     "build_stage_changes",
     "carried_media",

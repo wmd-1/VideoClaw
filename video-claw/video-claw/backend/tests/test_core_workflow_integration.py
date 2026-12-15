@@ -20,7 +20,7 @@ import config as config_module
 import core.persistence_service as persistence_service
 from api.dependencies import workflow_engine
 from config import Config, settings
-from core import media_refs
+from core import media_refs, workflow_store
 from core.agents.base_agent import AgentInterface
 from core.media_refs import ResolvedMedia
 from core.object_operations import ObjectCleanupWorker
@@ -301,6 +301,93 @@ def test_unreadable_explicit_selection_fails_before_the_model_runs(monkeypatch):
     assert "角色 c1" in error and "「角色/场景设计」" in error
 
 
+def test_fixing_missing_inputs_clears_the_stale_stage_error(monkeypatch):
+    """输入补齐后，失败阶段的“无法开始”红框立刻失效（不必靠重试才消失）。"""
+    sid = _new_session()
+    _use_agent(monkeypatch, WorkflowStage.CHARACTER_DESIGN, _character_agent(b"char"))
+    _run(WorkflowStage.CHARACTER_DESIGN, sid)
+    public = workflow_engine.get_state(sid).artifacts["character_design"]["characters"][0]["selected"]
+    _storyboard(sid)
+    workflow_engine.update_artifact(sid, "video_generation", {"clips": [
+        {"id": "seg_01_01", "episode": 1, "index": 1, "selected": "", "versions": [], "status": "pending"},
+        {"id": "seg_01_02", "episode": 1, "index": 2, "selected": "", "versions": [], "status": "pending"},
+    ]})
+    called = []
+    _use_agent(monkeypatch, WorkflowStage.POST_PRODUCTION, lambda *a: called.append(1) or {"payload": {}})
+    with pytest.raises(Exception, match="必需媒体不可用"):
+        _run(WorkflowStage.POST_PRODUCTION, sid)
+    assert called == []
+    state = workflow_engine.get_state(sid)
+    assert state.status["post_production"] == "error"
+    assert [issue["item_id"] for issue in state.stage_progress["post_production"]["missing_inputs"]] == [
+        "seg_01_01", "seg_01_02",
+    ]
+
+    # 只补一个片段：仍缺另一片段，失败态与清单都保留（真实错误不得被冲掉）
+    workflow_engine.update_artifact(sid, "video_generation", {"clips": [
+        {"id": "seg_01_01", "episode": 1, "index": 1, "selected": public, "versions": [public], "status": "done"},
+    ]})
+    state = workflow_engine.get_state(sid)
+    assert state.status["post_production"] == "error"
+    assert len(state.stage_progress["post_production"]["missing_inputs"]) == 2
+
+    # 全部补齐：陈旧错误连同 missing_inputs 一起清掉，阶段回到“可执行”而不是“已失败”
+    workflow_engine.update_artifact(sid, "video_generation", {"clips": [
+        {"id": "seg_01_02", "episode": 1, "index": 2, "selected": public, "versions": [public], "status": "done"},
+    ]})
+    state = workflow_engine.get_state(sid)
+    assert state.status["post_production"] == "pending"  # 无产物：待执行，不伪造 completed
+    progress = state.stage_progress["post_production"]
+    assert "missing_inputs" not in progress and progress["message"] == "待执行"
+    assert state.error is None
+    assert workflow_engine.get_status_snapshot(sid)["status"]["post_production"] == "pending"
+
+
+def test_fixing_missing_inputs_does_not_mark_empty_final_videos_completed(monkeypatch):
+    """补齐输入清掉 error 后，空 final_videos 占位仍不能算 completed。"""
+    sid = _new_session()
+    _use_agent(monkeypatch, WorkflowStage.CHARACTER_DESIGN, _character_agent(b"char"))
+    _run(WorkflowStage.CHARACTER_DESIGN, sid)
+    public = workflow_engine.get_state(sid).artifacts["character_design"]["characters"][0]["selected"]
+    _storyboard(sid)
+    workflow_engine.update_artifact(sid, "video_generation", {"clips": [
+        {"id": "seg_01_01", "episode": 1, "index": 1, "selected": "", "versions": [], "status": "pending"},
+    ]})
+    workflow_engine.update_artifact(sid, "post_production", {"final_videos": [], "final_video": ""})
+    _use_agent(monkeypatch, WorkflowStage.POST_PRODUCTION, lambda *a: {"payload": {}})
+    with pytest.raises(Exception, match="必需媒体不可用"):
+        _run(WorkflowStage.POST_PRODUCTION, sid)
+    assert workflow_engine.get_state(sid).status["post_production"] == "error"
+
+    workflow_engine.update_artifact(sid, "video_generation", {"clips": [
+        {"id": "seg_01_01", "episode": 1, "index": 1, "selected": public, "versions": [public], "status": "done"},
+    ]})
+    state = workflow_engine.get_state(sid)
+    assert state.status["post_production"] == "pending"  # 空成片占位：不是完成态
+    assert "missing_inputs" not in (state.stage_progress.get("post_production") or {})
+
+
+def test_post_production_completes_only_with_a_real_final_video(monkeypatch):
+    sid = _new_session()
+    _use_agent(monkeypatch, WorkflowStage.CHARACTER_DESIGN, _character_agent(b"char"))
+    _run(WorkflowStage.CHARACTER_DESIGN, sid)
+    public = workflow_engine.get_state(sid).artifacts["character_design"]["characters"][0]["selected"]
+
+    workflow_engine.update_artifact(sid, "post_production", {"final_videos": [], "final_video": ""})
+    assert workflow_engine.get_state(sid).status["post_production"] == "pending"
+    assert workflow_store.artifact_has_pending("post_production", {"final_videos": []}) is True
+
+    workflow_engine.update_artifact(sid, "post_production", {
+        "final_videos": [{"episode": 1, "name": "成片", "path": public}],
+        "final_video": public,
+    })
+    state = workflow_engine.get_state(sid)
+    assert state.status["post_production"] == "completed"
+    assert workflow_store.artifact_has_pending(
+        "post_production", {"final_videos": [{"path": public}]}
+    ) is False
+
+
 # ── 14.3 item events → execution layer, restart preview ─────
 def test_item_events_commit_to_execution_layer_before_being_forwarded(monkeypatch):
     sid = _new_session()
@@ -372,6 +459,122 @@ def test_restart_interrupts_foreign_running_execution(monkeypatch):
     assert snapshot["stage_progress"]["video_generation"]["interrupted_by_restart"] is True
     assert snapshot["execution_preview"]["video_generation"]["status"] == "interrupted"
     assert load_working(sid, "video_generation")["execution_json"]["active_items"] == {}
+
+
+def _video_clips_artifact(sid: str, *clip_ids: str) -> None:
+    _storyboard(sid)
+    workflow_engine.update_artifact(sid, "video_generation", {"clips": [
+        {"id": clip_id, "episode": 1, "index": index, "selected": "", "versions": [], "status": "pending"}
+        for index, clip_id in enumerate(clip_ids, 1)
+    ]})
+
+
+def _foreign_running_execution(sid: str, stage: str, execution_id: str,
+                               active_items: dict, version_candidates: dict) -> None:
+    """直写“上一进程遗留的 running 执行”，触发下次加载的重启恢复路径。"""
+    commit_session_change(
+        session_id=sid, owner=OWNER, expected_revision=load_committed(sid)["revision"],
+        stage_changes=[{"stage": stage,
+                        "execution_state": {"action": "start", "execution_id": execution_id, "boot_id": "old-boot"}}],
+        session_patch={"status_json": {**load_committed(sid)["status_json"], stage: "running"},
+                       "current_stage": stage, "boot_id": "old-boot"},
+    )
+    commit_session_change(
+        session_id=sid, owner=OWNER, expected_revision=load_committed(sid)["revision"],
+        stage_changes=[{"stage": stage, "execution": {
+            "execution_id": execution_id,
+            "active_items": active_items,
+            "version_candidates": version_candidates,
+        }}],
+    )
+
+
+def test_restart_recovery_backfills_published_clip_versions_without_guessing(monkeypatch):
+    """恢复回填（安全版 A）：versions 并集可见；单版本才自动选中，多版本留空且不误标完成。"""
+    sid = _new_session()
+    published = []
+    for content in (b"first", b"second", b"third"):
+        _use_agent(monkeypatch, WorkflowStage.CHARACTER_DESIGN, _character_agent(content))
+        _run(WorkflowStage.CHARACTER_DESIGN, sid)
+        published.append(
+            workflow_engine.get_state(sid).artifacts["character_design"]["characters"][0]["selected"]
+        )
+    single, older, newer = published
+    assert len({single, older, newer}) == 3
+    _video_clips_artifact(sid, "seg_01_01", "seg_01_02")
+
+    _foreign_running_execution(sid, "video_generation", "ex-old", {
+        "clips:seg_01_01": {"seq": 1, "status": "done", "selected": single, "versions": [single]},
+        "clips:seg_01_02": {"seq": 2, "status": "done", "selected": newer, "versions": [older, newer]},
+    }, {
+        single: {"item": "clips:seg_01_01"},
+        older: {"item": "clips:seg_01_02"},
+        newer: {"item": "clips:seg_01_02"},
+    })
+    workflow_engine.sessions.clear()
+    assert workflow_engine.load_sessions() >= 1
+
+    state = workflow_engine.get_state(sid)
+    clips = {clip["id"]: clip for clip in state.artifacts["video_generation"]["clips"]}
+    # 单版本：回填并自动选中（无歧义），条目状态回到 done
+    assert clips["seg_01_01"]["versions"] == [single]
+    assert clips["seg_01_01"]["selected"] == single and clips["seg_01_01"]["status"] == "done"
+    # 多版本：只并 versions，不替用户选（D14）；缺失片段未补 → waiting，不误标 completed
+    assert clips["seg_01_02"]["versions"] == [older, newer]
+    assert clips["seg_01_02"]["selected"] == ""
+    assert state.status["video_generation"] == "waiting"
+
+
+def test_failed_video_execution_backfills_published_partial_results(monkeypatch):
+    """失败收尾（安全版 A）：已发布的单版本片段回填产物，阶段失败态与其它片段不受影响。"""
+    sid = _new_session()
+    _video_clips_artifact(sid, "seg_01_01", "seg_01_02")
+
+    def video(agent, _input, _intervention):
+        clip = _write(agent, "clips/seg_01_01.mp4", b"clip-1")
+        agent._report_progress("视频生成", "完成", 50, data={"asset_complete": {
+            "type": "clips", "id": "seg_01_01", "status": "done", "selected": clip, "versions": [clip],
+        }})
+        raise RuntimeError("模型中途失败")
+
+    _use_agent(monkeypatch, WorkflowStage.VIDEO_GENERATION, video)
+    with pytest.raises(RuntimeError, match="模型中途失败"):
+        _run(WorkflowStage.VIDEO_GENERATION, sid)
+
+    state = workflow_engine.get_state(sid)
+    assert state.status["video_generation"] == "error"
+    clips = {clip["id"]: clip for clip in state.artifacts["video_generation"]["clips"]}
+    versions = clips["seg_01_01"]["versions"]
+    assert len(versions) == 1 and versions[0].startswith("/code/result/_media/")
+    assert clips["seg_01_01"]["selected"] == versions[0]
+    assert clips["seg_01_01"]["status"] == "done"
+    assert clips["seg_01_02"]["selected"] == "" and clips["seg_01_02"]["versions"] == []
+
+
+def test_stopped_video_execution_backfills_published_partial_results(monkeypatch):
+    """停止收尾（安全版 A）：停止前已发布的单版本片段同样回填产物，阶段保持 stopped。"""
+    sid = _new_session()
+    _video_clips_artifact(sid, "seg_01_01", "seg_01_02")
+
+    def video(agent, _input, _intervention):
+        clip = _write(agent, "clips/seg_01_01.mp4", b"clip-1")
+        agent._report_progress("视频生成", "完成", 50, data={"asset_complete": {
+            "type": "clips", "id": "seg_01_01", "status": "done", "selected": clip, "versions": [clip],
+        }})
+        raise asyncio.CancelledError()
+
+    _use_agent(monkeypatch, WorkflowStage.VIDEO_GENERATION, video)
+    with pytest.raises(asyncio.CancelledError):
+        _run(WorkflowStage.VIDEO_GENERATION, sid)
+
+    state = workflow_engine.get_state(sid)
+    assert state.status["video_generation"] == "stopped"
+    clips = {clip["id"]: clip for clip in state.artifacts["video_generation"]["clips"]}
+    versions = clips["seg_01_01"]["versions"]
+    assert len(versions) == 1 and versions[0].startswith("/code/result/_media/")
+    assert clips["seg_01_01"]["selected"] == versions[0]
+    assert clips["seg_01_01"]["status"] == "done"
+    assert clips["seg_01_02"]["selected"] == "" and clips["seg_01_02"]["versions"] == []
 
 
 # ── 14.4 edits, uploads, previews, cross-stage sync ─────

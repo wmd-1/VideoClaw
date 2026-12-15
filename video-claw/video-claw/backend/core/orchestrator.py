@@ -550,7 +550,10 @@ class WorkflowEngine:
         )
 
     def _recover(self, session_id: str) -> Optional[WorkflowState]:
-        """上一进程遗留的 running：状态归一为 stopped，执行层以 interrupted 结束（active→last）。"""
+        """上一进程遗留的 running：状态归一为 stopped，执行层以 interrupted 结束（active→last）。
+
+        同时把被中断执行已发布的条目结果回填产物（安全版方案 A），再按产物完整性重算状态。
+        """
         reason = "服务重启导致执行中断（非用户手动停止）"
 
         def execution_states(after: WorkflowState) -> Dict[str, Dict[str, Any]]:
@@ -562,10 +565,27 @@ class WorkflowEngine:
                 and execution.get("boot_id") != self._boot_id and execution.get("execution_id")
             }
 
+        def apply(after: WorkflowState) -> Any:
+            changed = self._recover_stale_running(after)
+            backfilled = False
+            for stage_key, execution in list(after.executions.items()):
+                # 只回填本次恢复真正要结束的陈旧执行（与 execution_states / _needs_recovery 同口径）；
+                # 本进程自己的在途执行不回填：中途改产物会让收尾的 _prefer_user_edits 基线比对
+                # 把回填值误判为用户手改，覆盖本轮 payload 的 selected。
+                if (
+                    isinstance(execution, dict)
+                    and execution.get("status") == "running"
+                    and execution.get("boot_id") != self._boot_id
+                    and execution.get("execution_id")
+                ):
+                    if self._backfill_from_execution(after, stage_key):
+                        backfilled = True
+            if backfilled:
+                self._recalculate_all_statuses(after)
+            return changed or backfilled
+
         try:
-            state, _ = self._mutate(
-                session_id, self._recover_stale_running, execution_states=execution_states,
-            )
+            state, _ = self._mutate(session_id, apply, execution_states=execution_states)
             return state
         except Exception:
             logger.exception("stale-running-recovery failed: session=%s", session_id)
@@ -1437,7 +1457,9 @@ class WorkflowEngine:
         return self._load(session_id)
 
     def _recover_stale_running(self, state: WorkflowState) -> bool:
-        """将无主的陈旧 running 阶段归一为 stopped（可重做的终态），产物/versions/selected 不动。
+        """将无主的陈旧 running 阶段归一为 stopped（可重做的终态）；本函数不改产物。
+
+        执行层结果回填由 `_recover` 在其后调用 `_backfill_from_execution` 完成。
 
         判据（D1）：阶段为 running 且其归属凭据与当前进程不一致（含旧会话缺 boot_id）。
         有主（boot_id == 当前进程，含本进程内正在跑）不改。同进程内“boot_id 匹配但执行悬空”
@@ -1463,6 +1485,98 @@ class WorkflowEngine:
             state.boot_id = None
             state.error = None
             state.updated_at = datetime.now()
+        return changed
+
+    @classmethod
+    def _backfill_from_execution(cls, state: WorkflowState, stage_key: str) -> bool:
+        """把执行层“已发布但未合入产物”的条目结果回填产物（方案 A 安全版：恢复/失败收尾时）。
+
+        来源只认执行层 `version_candidates`（已上传成功、未随 payload 合入的公开路径）与其
+        条目记录（active_items / last_items），不搬运历史 versions，避免把已重做丢弃的旧版本
+        带回产物：
+        - `versions`：产物现有 versions + 这些候选路径取并集（保序去重），让“已发布的版本”
+          在产物中可见；
+        - `selected`：仅当产物该条目尚未选中、合并后版本数恰为 1、且执行层条目记录为 done
+          且其选中值正是该唯一版本时回填（单版本无歧义）；多版本保持未选中，交由卡片提示
+          用户显式选择（D14：后期拼接不回退、不静默换版）。
+        不创建产物中不存在的条目、不覆盖已有非空选中、不写阶段状态（不伪造 completed）。
+
+        候选去向（为什么不依赖抢占方收尾时回填）：
+        - 正常收尾：旧候选经 `start_execution` 保留 → `_version_history` 进入 Agent 历史 →
+          payload 的 versions/selected 带出 → 产物合入且 `merged_candidates` 从候选清除；
+        - 失败/停止/重启恢复收尾：候选留在执行层，由本函数回填产物；
+        - 后台单条重生成（`run.background=True`）：收尾只合目标条目且不动执行状态，非目标
+          条目的旧候选继续留在执行层，留待后续失败/恢复收尾时回填。
+        """
+        execution = state.executions.get(stage_key)
+        artifact = state.artifacts.get(stage_key)
+        if not isinstance(execution, dict) or not isinstance(artifact, dict) or not artifact:
+            return False
+        containers = workflow_store.ITEM_CONTAINERS.get(stage_key, ())
+        candidates = execution.get("version_candidates")
+        if not containers or not isinstance(candidates, dict) or not candidates:
+            return False
+        records: Dict[str, Dict[str, Any]] = {}
+        for bucket in ("active_items", "last_items"):
+            items = execution.get(bucket)
+            if not isinstance(items, dict):
+                continue
+            for key, record in items.items():
+                if isinstance(record, dict):
+                    records[str(key)] = {**records.get(str(key), {}), **record}
+        candidate_paths: Dict[str, List[str]] = {}
+        for public, info in candidates.items():
+            key = str((info or {}).get("item") or "") if isinstance(info, dict) else ""
+            text = str(public or "").strip()
+            if key and text and text not in candidate_paths.setdefault(key, []):
+                candidate_paths[key].append(text)
+        changed = False
+        for key, public_paths in candidate_paths.items():
+            container, _, item_id = key.partition(":")
+            if container not in containers or not item_id:
+                continue
+            items = artifact.get(container)
+            if not isinstance(items, list):
+                continue
+            item = next(
+                (entry for entry in items
+                 if isinstance(entry, dict) and str(entry.get("id") or "") == item_id),
+                None,
+            )
+            if item is None:
+                continue
+            record = records.get(key) or {}
+            # 候选按条目记录里的 versions 顺序排列（JSONB 对象键无序，数组有序）：
+            # 保持“越新越靠后”的版本次序，与 Agent _list_versions 口径一致。
+            ordered: List[str] = []
+            record_versions = record.get("versions") if isinstance(record.get("versions"), list) else []
+            for value in record_versions:
+                text = value if isinstance(value, str) else (
+                    value.get("path") if isinstance(value, dict) else None
+                )
+                text = str(text or "").strip()
+                if text in public_paths and text not in ordered:
+                    ordered.append(text)
+            for text in public_paths:
+                if text not in ordered:
+                    ordered.append(text)
+            existing = item.get("versions") if isinstance(item.get("versions"), list) else []
+            versions = list(existing)
+            for text in ordered:
+                if text not in versions:
+                    versions.append(text)
+            if versions != existing:
+                item["versions"] = versions
+                changed = True
+            if str(item.get("selected") or "").strip() or len(versions) != 1:
+                continue
+            selected = str(record.get("selected") or "").strip()
+            if record.get("status") != "done" or not selected or selected != versions[0]:
+                continue
+            item["selected"] = selected
+            if item.get("status") in (None, "pending"):
+                item["status"] = "done"
+            changed = True
         return changed
 
     def get_stop_event(self, session_id: str) -> threading.Event:
@@ -2642,6 +2756,23 @@ class WorkflowEngine:
             - 如果列表项存在 selected 为空的情况: waiting
             - 如果列表项全部已选择(或不需要选择): completed
         """
+        cleared_input_errors: List[str] = []
+
+        def sync_progress_text(stage_key: str, status_value: str) -> None:
+            """状态归一后同步进度文案：停止/陈旧输入错误的遗留文案不得继续留在进度里。"""
+            message = {"completed": "已完成", "waiting": "等待确认", "pending": "待执行"}[status_value]
+            progress = state.stage_progress.get(stage_key)
+            progress = dict(progress) if isinstance(progress, dict) else {}
+            progress.pop("missing_inputs", None)
+            progress.update({
+                "phase": stage_key,
+                "step": message,
+                "message": message,
+                "percent": 100 if status_value in ("completed", "waiting") else progress.get("percent", 0),
+                "updated_at": time.time(),
+            })
+            state.stage_progress[stage_key] = progress
+
         for stage in WorkflowStage:
             if stage in [WorkflowStage.INIT, WorkflowStage.COMPLETED]:
                 continue
@@ -2653,12 +2784,25 @@ class WorkflowEngine:
             # 如果当前阶段正在运行，不自动覆盖其为 completed/waiting (除非它目前是空)
             # reconfirm 同等对待：“产物已完成但输入已变”是显式标记，不得被任何写入的重算冲回
             current_s_status = state.status.get(s_val, "pending")
-            if current_s_status in ("running", "error", STATUS_RECONFIRM):
+            if current_s_status in ("running", STATUS_RECONFIRM):
                 continue
+            if current_s_status == "error":
+                # 失败本身是粘滞的（真实错误不得被后续写入冲掉）；唯一例外：
+                # 失败原因是“必需输入不可用”，而这些输入已被补齐——此时它是陈旧错误，
+                # 连同 stage_progress 的 missing_inputs 一起失效，否则用户补齐素材后仍会
+                # 一直看到“无法开始”的红框，只能靠重试才消失。
+                if not self._missing_inputs_resolved(state, s_val):
+                    continue
+                cleared_input_errors.append(s_val)
+                progress = state.stage_progress.get(s_val)
+                if isinstance(progress, dict):
+                    progress.pop("missing_inputs", None)
 
             art = state.artifacts.get(s_val)
             if not art or not isinstance(art, dict):
                 state.status[s_val] = "pending"
+                if s_val in cleared_input_errors:
+                    sync_progress_text(s_val, "pending")
                 continue
             
             # 检查是否有待处理的“空数据占位”
@@ -2701,25 +2845,82 @@ class WorkflowEngine:
                 clips = art.get("clips", [])
                 if not clips or any(not c.get("selected") for c in clips):
                     has_pending = True
+            elif s_val == "post_production":
+                # 成片未产出（含空 final_videos 占位）既不是完成态也没有待确认内容：
+                # 不得因没有专属分支而落到默认 completed。
+                if not workflow_store.post_production_has_final(art):
+                    state.status[s_val] = "pending"
+                    if s_val in cleared_input_errors or current_s_status == "stopped":
+                        sync_progress_text(s_val, "pending")
+                    continue
+                has_pending = False
             
             if has_pending:
                 state.status[s_val] = "waiting"
             else:
                 # 已经有数据且没有 pending 项，标记为完成
                 state.status[s_val] = "completed"
-            if current_s_status == "stopped" and state.status[s_val] in ("completed", "waiting"):
-                # 停止不是粘滞状态：上传/保存重新归一后，进度文案必须同步离开“已取消/已停止”。
-                message = "等待确认" if state.status[s_val] == "waiting" else "已完成"
-                progress = state.stage_progress.get(s_val)
-                progress = dict(progress) if isinstance(progress, dict) else {}
-                progress.update({
-                    "phase": s_val,
-                    "step": message,
-                    "message": message,
-                    "percent": 100 if state.status[s_val] == "completed" else progress.get("percent", 0),
-                    "updated_at": time.time(),
-                })
-                state.stage_progress[s_val] = progress
+            stale_input_error = s_val in cleared_input_errors
+            if (current_s_status == "stopped" or stale_input_error) and state.status[s_val] in (
+                "completed", "waiting",
+            ):
+                # 停止/陈旧输入错误不是粘滞状态：上传、保存选择、重算归一后，
+                # 进度文案必须同步离开“已取消/已停止/执行失败”。
+                sync_progress_text(s_val, state.status[s_val])
+
+        if cleared_input_errors:
+            # 会话级错误文案与 in-memory 错误投影都只对应“当前阶段那次失败”：
+            # 仅当清理的正是这条错误（按错误来源阶段与文案比对）才一并清空，
+            # 避免状态已恢复却仍挂着旧的错误横幅，也避免误清别的阶段的错误。
+            with self._state_lock:
+                for stage_key in cleared_input_errors:
+                    execution_error = str(((state.executions.get(stage_key) or {}).get("error")) or "")
+                    if not execution_error:
+                        continue
+                    if state.current_stage.value == stage_key and state.error == execution_error:
+                        state.error = None
+                    if self._errors.get(state.session_id) == execution_error:
+                        self._errors[state.session_id] = None
+
+    @staticmethod
+    def _missing_inputs_resolved(state: WorkflowState, stage_key: str) -> bool:
+        """失败阶段的“必需输入不可用”是否已被用户补齐（只核对能廉价判定的原因）。
+
+        失败清单来自 `ConsumptionError.as_dicts()`（core/consumption.py）：每条都带
+        `source_stage/container/item_id/field/reason`。这里只认：
+        - `empty`：来源条目已选中非空值；
+        - `missing_item`：来源条目已存在且字段非空。
+        `missing/not_found/unavailable/invalid` 需要物化（下载/探测存储）才能核对，
+        本函数不碰 I/O，一律视为未补齐，保持失败态交给重试重新判定。
+
+        适用范围：仅非后台阶段执行。后台单条重生成（`run.background=True`）失败不写
+        `missing_inputs`（其条目结果直接合入产物，不走本清单），该路径不参与本判定。
+        """
+        issues = (state.stage_progress.get(stage_key) or {}).get("missing_inputs")
+        if not isinstance(issues, list) or not issues:
+            return False
+        for issue in issues:
+            if not isinstance(issue, dict):
+                return False
+            if str(issue.get("reason") or "") not in ("empty", "missing_item"):
+                return False
+            source_stage = str(issue.get("source_stage") or "")
+            if not source_stage or source_stage == "input":
+                return False
+            artifact = state.artifacts.get(source_stage)
+            items = artifact.get(str(issue.get("container") or "")) if isinstance(artifact, dict) else None
+            item_id = str(issue.get("item_id") or "")
+            field = str(issue.get("field") or "selected")
+            item = next(
+                (
+                    entry for entry in items or []
+                    if isinstance(entry, dict) and str(entry.get("id") or "") == item_id
+                ),
+                None,
+            )
+            if not isinstance(item, dict) or not str(item.get(field) or "").strip():
+                return False
+        return True
 
     @staticmethod
     def _preserve_item_error_fields(previous_artifact: Dict[str, Any], payload: Dict[str, Any], stage: WorkflowStage) -> None:
@@ -3475,7 +3676,9 @@ class WorkflowEngine:
         requires_intervention = bool(result.get("requires_intervention", False))
         cast_reparse_requested = False
         if run.preempted or not self._owns_current_execution(run):
-            # 被新执行抢占：迟到收尾一律丢弃（不写状态、不覆盖产物）
+            # 被新执行抢占：迟到收尾一律丢弃（不写状态、不覆盖产物）。
+            # 已发布的条目结果留在执行层 version_candidates（随 start_execution 保留），
+            # 由抢占方执行结束时（正常收尾合入／失败或恢复收尾回填）进入产物。
             run.discarded = True
             run.finished = True
             logger.warning(
@@ -3714,6 +3917,10 @@ class WorkflowEngine:
         def apply(after: WorkflowState) -> None:
             previous = (after.stage_progress.get(stage_key) or {}).get("percent", 0)
             if not run.background:
+                execution = after.executions.get(stage_key)
+                if isinstance(execution, dict) and execution.get("status") == "running":
+                    # 失败/停止前已发布的条目结果回填产物（不覆盖错误状态、不伪造完成）
+                    self._backfill_from_execution(after, stage_key)
                 # 停止收尾只在“阶段已不归本次执行所有”时保留现状：
                 # stopped 视为幂等；waiting/completed 说明停止后用户写入已把它归一（“停止不是粘滞状态”）；
                 # running 必须写停止/失败，否则失败的新执行会把阶段永远停在运行中。

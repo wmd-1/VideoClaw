@@ -236,8 +236,8 @@ def _full_pipeline(sid):
         reference=reference,
         rewrite=rewrite,
         clips=clips,
-        # 后期阶段尚无产物时状态重算会回到 pending；铺一份空成片清单保证前置态是 completed
-        post={"final_videos": []},
+        # 空成片清单占位不再是完成态；铺一条真实成片保证前置态是 completed
+        post={"final_videos": [{"episode": 1, "name": "成片", "path": _media("pipeline_final.mp4")}]},
         statuses=ALL_DONE_STATUSES,
         current_stage=WorkflowStage.STORYBOARD,
     )

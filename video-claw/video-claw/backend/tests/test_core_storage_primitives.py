@@ -1111,7 +1111,8 @@ def test_character_prompt_rewrite_and_post_plans():
     ]
     artifacts["video_generation"]["clips"] = [
         {"id": "seg_1_1", "episode": 1, "selected": "/code/result/_media/a.mp4"},
-        {"id": "seg_2_1", "name": "第2集-片段1", "selected": ""},
+        {"id": "seg_2_1", "name": "第2集-片段1", "selected": "",
+         "versions": ["/code/result/_media/v1.mp4", "/code/result/_media/v2.mp4"]},
     ]
     artifacts["post_production"] = {"clips": [{"id": "seg_1_1", "selected": "/code/result/wrong.mp4"}]}
     assert _plan("post_production", artifacts, episodes=[1]) == [
@@ -1121,12 +1122,21 @@ def test_character_prompt_rewrite_and_post_plans():
     with pytest.raises(ConsumptionError) as excinfo:
         materialize_stage_inputs("post_production", artifacts, _user(), episodes=[2])
     assert [(i.target.item_id, i.reason) for i in excinfo.value.issues] == [("seg_2_1", "empty")]
+    # 未选中但已有版本：提示版本数与去哪选（照文案引导，不该把“已有版本”误述为从未生成）
+    issue = excinfo.value.issues[0]
+    assert issue.versions == 2
+    message = issue.as_dict("post_production")["message"]
+    assert message == (
+        "视频片段 seg_2_1 的选中媒体未选择（用于本条目的拼接片段）；"
+        "该视频片段已有 2 个版本，请到「视频生成」卡片选择其一"
+    )
     # 未重拼的集不参与：第 2 集的空片段不影响只重拼第 1 集（a.mp4 不可读则另报 not_found）
     assert [t.item_id for t in plan_targets("post_production", artifacts, episodes=[1])] == ["seg_1_1"]
     artifacts["video_generation"]["clips"][1]["selected"] = "/code/result/_media/missing.mp4"
     with pytest.raises(ConsumptionError) as excinfo:  # 选中片段缺失：报清单并中止，不跳过
         materialize_stage_inputs("post_production", artifacts, _user(), episodes=[2])
     assert [(i.target.item_id, i.reason) for i in excinfo.value.issues] == [("seg_2_1", "not_found")]
+    assert "个版本" not in excinfo.value.issues[0].describe()  # 非“未选中”原因不带版本提示
 
 
 def test_video_selected_or_latest_indexed_version_is_materialized(cleanup_objects):
