@@ -1214,14 +1214,17 @@ class ScriptWriterAgent(AgentInterface):
             )
         # 清洗裁决与逐行时长：与清洗合并为一次模型调用；失败回退规则层。
         try:
+            known_names = (script_import.extract_cast(lines) or []) + list(inferred_characters or [])
             model_decisions = await self._clean_estimate_with_model(
                 cleaning,
-                (script_import.extract_cast(lines) or []) + list(inferred_characters or []),
+                known_names,
                 is_zh,
                 _call,
             )
             if model_decisions:
-                applied = script_cleaning.apply_model_decisions(cleaning, model_decisions)
+                applied = script_cleaning.apply_model_decisions(
+                    cleaning, model_decisions, character_names=known_names
+                )
                 logger.info("[ScriptImport] model decisions: %s", applied)
         except Exception:
             logger.warning("[ScriptImport] 清洗裁决失败，回退规则层", exc_info=True)

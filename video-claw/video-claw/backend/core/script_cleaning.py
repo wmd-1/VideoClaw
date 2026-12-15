@@ -99,39 +99,12 @@ _ISOLATED_SPEAKER_RE = re.compile(
     r"^\s*(?:\*\*)?(?P<name>[^:：\n]{1,24}?)(?:\*\*)?\s*(?:[（(][^）)]{0,40}[）)])?\s*[:：]\s*(?:\*\*)?\s*$"
 )
 _TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?[\s:\-|—]+\|?\s*$")
-# 剧本自带的镜头或段落标题（如「【0—4秒｜中景】」「【0-20秒 开篇·观大势｜大场景开篇】」「[4-9s | 双人镜头]」）。
-# 这类行是剧本的分段与镜头设计，不留在正文里；时间范围与镜头要求挂到其后第一行正文上。
-_SHOT_HEADING_RE = re.compile(
-    r"^\s*[【\[]\s*(?P<start>\d+)\s*(?P<unit_start>s|S|秒)?\s*[—\-–~至到]\s*(?P<end>\d+)\s*(?P<unit_end>s|S|秒)?\s*"
-    r"(?P<rest>[^】\]]{0,40}?)\s*[】\]]\s*$"
-)
-
-
-def _match_shot_heading(text: str):
-    """匹配带括号的时间范围标题。
-
-    时间范围必须带「秒/s」单位，或者其后有「｜」分隔的镜头要求；
-    「【1998-2005年 业务发展历程】」这类年份说明不是镜头标题。
-    """
-    match = _SHOT_HEADING_RE.match(str(text or ""))
-    if not match:
-        return None
-    if match.group("unit_start") or match.group("unit_end") or re.search(r"[|｜]", match.group("rest") or ""):
-        return match
-    return None
+# 剧本自带的镜头或段落标题（如「【0—4秒｜中景】」）不留在正文里；判定与分镜共用 script_import.match_shot_heading。
 # 「二、完整分镜脚本（含画面+旁白+字幕+时长）」这类章节标题不是剧情内容。
 _SECTION_HEADING_RE = re.compile(
     r"^\s*(?:#\s*)?(?:\*\*)?[一二三四五六七八九十百\d]{1,3}\s*[、.．]\s*[^。！？\n]{0,30}"
     r"(?:脚本|分镜|附录|章节|目录)[^。！？\n]{0,20}$"
 )
-
-
-def _shot_hint(text: str) -> str:
-    """标题里对镜头的要求：分隔符之后的部分；没有分隔符时是时间范围之后的全部内容。"""
-    value = str(text or "").strip().strip("*# ")
-    if not value:
-        return ""
-    return re.split(r"[|｜]", value)[-1].strip(" ·・").strip()
 
 
 @dataclass
@@ -502,12 +475,12 @@ def clean_script(raw_text: str) -> CleaningResult:
             continue
 
         # 剧本自带的镜头或段落标题：不留在正文里，时间范围与镜头要求挂到其后第一行正文上。
-        shot_heading = _match_shot_heading(stripped)
+        shot_heading = script_import.match_shot_heading(stripped)
         if shot_heading:
             heading_start, heading_end = int(shot_heading.group("start")), int(shot_heading.group("end"))
             if heading_end > heading_start:
                 result.pending_heading["block_timecode"] = heading_end - heading_start
-            shot_hint = _shot_hint(shot_heading.group("rest"))
+            shot_hint = script_import.shot_hint(shot_heading.group("rest"))
             if shot_hint:
                 result.pending_heading["shot_hint"] = shot_hint
             result.removed(line_no, stripped, "shot_heading", "镜头或段落标题（时间范围与镜头要求已交给分镜）")
@@ -630,7 +603,12 @@ _NOTE_LINE_RE = re.compile(
     r"^\s*(?:\*\*)?(?:注|备注|说明|提示|提醒|建议|总结|以上|以下|希望|如需|如果需要|这个剧本|本剧本|温馨提示|导演|拍摄"
     r"|仅供|谢谢|感谢|版权|未经|禁止|转载)"
 )
-_LABEL_PREFIX_RE = re.compile(r"^\s*(?:\*\*)?[^：:\s，,。！？]{1,10}(?:\*\*)?\s*[：]")
+# 元信息标签：带这些标签的行是剧本说明，即使以句号结尾也交给模型决定去留。
+_META_NOTE_LABEL_RE = re.compile(
+    r"^\s*(?:\*\*)?(?:出品方?|片名|产品|风格|基调|类型|主线|主题|版本|作者|来源|声明|版权|配音|配乐"
+    r"|服装|化妆|道具|统筹|监制|编剧|导演|摄像|剪辑|时长|总时长|视频时长|受众|目标|要求|规格"
+    r"|说明|备注|注|提示|提醒|建议|总结|标题|演员表|制作|发行)(?:\*\*)?\s*[:：]"
+)
 # 剧情标签：带这些标签的行是剧本对画面、声音或台词的要求，模型判为非正文时一律不删除。
 _STORY_LABEL_RE = re.compile(
     r"^\s*(?:\*\*)?[【\[]?\s*(?:画面描述|画面|场景描述|镜头描述|镜头|动作|台词|独白|旁白|画外音"
@@ -650,20 +628,49 @@ _SPOKEN_LINE_RE = re.compile(
 )
 
 
-def _is_spoken_line(text: str) -> bool:
-    return bool(_SPOKEN_LINE_RE.match(str(text or "")))
+def _labelled_sentence(text: str) -> str:
+    """行首带短标签、后面是完整句子的行（如「老板：他转过身。」「办公特写：梳理客户清单。」），返回行首标签。
+
+    带元信息标签、说明性词语或形似标题的行不算；不是这类行时返回空字符串。
+    """
+    value = str(text or "")
+    if _NOTE_LINE_RE.match(value) or _HEADING_LIKE_RE.match(value) or _META_NOTE_LABEL_RE.match(value):
+        return ""
+    match = re.match(r"^\s*(?:\*\*)?([^：:，。！？\s]{1,12})(?:[（(][^）)]{0,20}[）)])?(?:\*\*)?\s*[:：]", value)
+    if not match or not _SENTENCE_END_RE.search(value.rstrip()):
+        return ""
+    return match.group(1).strip("*")
+
+
+def _is_spoken_line(text: str, character_names: Iterable[Any] = ()) -> bool:
+    """带引号的说话行，或行首是已知角色名、后面是完整句子的说话行（如「老板：他转过身。」）。
+
+    「办公特写：…」这类描述性标签不是说话人。
+    """
+    value = str(text or "")
+    if _SPOKEN_LINE_RE.match(value):
+        return True
+    label = _labelled_sentence(value)
+    if not label:
+        return False
+    for item in character_names or ():
+        name = str(item.get("name") if isinstance(item, dict) else item or "").strip()
+        if name and (label == name or label.endswith(name)):
+            return True
+    return False
 
 
 def _non_content_allowed(text: str) -> bool:
     """模型判为非正文的行能否删除。
 
-    带剧情标签的行、说话行、以句号等标点结尾的完整句子是剧情内容（动作、画面描述），
-    不论长短都不交给模型删除；标题、章节名、说明和没有句读的短行以模型的判断为准。
+    带剧情标签的行、说话行（包括「老板：他转过身。」这类不带引号的台词）、带短标签的完整句子、
+    以句号等标点结尾的完整句子是剧情内容（动作、画面描述），不论长短都不交给模型删除；
+    标题、章节名、说明、带元信息标签的行和没有句读的短行以模型的判断为准。
     """
     value = str(text or "")
-    if _STORY_LABEL_RE.match(value) or _is_spoken_line(value):
+    if _STORY_LABEL_RE.match(value) or _SPOKEN_LINE_RE.match(value) or _labelled_sentence(value):
         return False
-    if _NOTE_LINE_RE.match(value) or _LABEL_PREFIX_RE.match(value) or _HEADING_LIKE_RE.match(value):
+    if _NOTE_LINE_RE.match(value) or _HEADING_LIKE_RE.match(value) or _META_NOTE_LABEL_RE.match(value):
         return True
     return not _SENTENCE_END_RE.search(value.rstrip())
 
@@ -723,8 +730,9 @@ def _drop_positions(result: CleaningResult, positions: Iterable[int]) -> None:
     result.summary["kept_lines"] = len([line for line in result.clean_lines if line.strip()])
 
 
-def apply_model_decisions(result: CleaningResult, decisions: Iterable[dict]) -> Dict[str, Any]:
-    """应用模型裁决结果（带护栏）；返回应用统计。
+def apply_model_decisions(result: CleaningResult, decisions: Iterable[dict], character_names: Iterable[Any] = ()) -> Dict[str, Any]:
+    """应用模型裁决结果（带护栏）；返回应用统计。`character_names` 用来认出「老板：他转过身。」这类
+    不带引号的说话行。
 
     护栏：行号必须在保留行内；片段逐字可回查且覆盖整行；规则层已确定的叠加层/
     标题/预留位不可被改回；带时间码的行不可判为非正文；带说话人的台词行和剧情内容不可被
@@ -755,7 +763,7 @@ def apply_model_decisions(result: CleaningResult, decisions: Iterable[dict]) -> 
                 "heading", "subtitle", "sfx", "effect", "transition", "placeholder", "scene_desc", "shot_heading",
             )
         spoken_line = (info.get("kind") == "dialogue" and info.get("speaker")) \
-            or _is_spoken_line(result.clean_lines[position])
+            or _is_spoken_line(result.clean_lines[position], character_names)
         if spoken_line and kind in ("non_content", "scene_desc"):
             # 规则层已认出说话人的台词行、带引号的说话行：不交给模型删除或改成画面描述。
             rejected.append({"line": position, "reason": "dialogue_line"})

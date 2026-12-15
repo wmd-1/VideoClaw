@@ -304,6 +304,34 @@ _PLACEHOLDER_RE = re.compile(r"^\s*[\[【（(]\s*[^\]】）)]{0,12}预留位\s*[
 _SCENE_DESC_RE = re.compile(
     r"^\s*(?:【\s*画面描述\s*】|(?:画面|场景|环境)描述\s*[:：])"
 )
+# 剧本自带的镜头或段落标题（如「【0—4秒｜中景】」「【0-20秒 开篇·观大势｜大场景开篇】」「[4-9s | 双人镜头]」）。
+# 清洗与分镜共用这一份判定，避免两处各写一份后出现判定错位。
+SHOT_HEADING_RE = re.compile(
+    r"^\s*[【\[]\s*(?P<start>\d+)\s*(?P<unit_start>s|S|秒)?\s*[—\-–~至到]\s*(?P<end>\d+)\s*(?P<unit_end>s|S|秒)?\s*"
+    r"(?P<rest>[^】\]]{0,40}?)\s*[】\]]\s*$"
+)
+
+
+def match_shot_heading(text: str):
+    """匹配带括号的时间范围标题；不是标题时返回 None。
+
+    时间范围必须带「秒/s」单位，或者其后有「｜」分隔的镜头要求；
+    「【1998-2005年 业务发展历程】」这类年份说明不是镜头标题。
+    """
+    match = SHOT_HEADING_RE.match(str(text or ""))
+    if not match:
+        return None
+    if match.group("unit_start") or match.group("unit_end") or re.search(r"[|｜]", match.group("rest") or ""):
+        return match
+    return None
+
+
+def shot_hint(text: str) -> str:
+    """标题里对镜头的要求：分隔符之后的部分；没有分隔符时是时间范围之后的全部内容。"""
+    value = str(text or "").strip().strip("*# ")
+    if not value:
+        return ""
+    return re.split(r"[|｜]", value)[-1].strip(" ·・").strip()
 # 「[场景：李大海家中，客厅]」这类行内场景志不是动作/台词
 _BRACKET_SCENE_RE = re.compile(r"^\s*[\[【]\s*(?:场景|地点|时间|画面|镜头)\s*[:：]")
 _NARRATION_RE = re.compile(

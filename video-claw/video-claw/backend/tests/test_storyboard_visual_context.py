@@ -347,6 +347,18 @@ def test_short_story_sentences_are_not_deleted():
     applied = script_cleaning.apply_model_decisions(result, [{"line": 0, "kind": "non_content"}])
     assert applied["removed"] == 0
     assert "他转过身。" in result.clean_lines
+    # 不带引号的说话行同样受保护：既不能删除，也不能被改成画面描述
+    assert script_cleaning._non_content_allowed("老板：他转过身。") is False
+    result = script_cleaning.clean_script("老板：他转过身。\n客户经理：“请问需要办理什么业务？”")
+    applied = script_cleaning.apply_model_decisions(result, [
+        {"line": 0, "kind": "non_content"}, {"line": 0, "kind": "scene_desc"},
+    ], character_names=["老板"])
+    assert applied["removed"] == 0
+    assert result.line_info[0]["kind"] != "scene_desc"
+    assert "老板：他转过身。" in result.clean_lines
+    # 带元信息标签的说明行即使以句号结尾，仍然交给模型决定
+    assert script_cleaning._non_content_allowed("出品方：某某银行某某支行，仅供内部培训使用。") is True
+    assert script_cleaning._non_content_allowed("温馨提示：本片由某某银行出品。") is True
 
 
 def test_year_caption_is_not_a_shot_heading():
