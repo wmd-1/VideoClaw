@@ -235,8 +235,16 @@ class StoryboardAgent(AgentInterface):
     # 剧本自带的镜头标题（如「【0—4秒｜中景】」）：不单独成单元；时间范围作为其后续内容的参考时长，
     # 分隔符后的内容是对镜头的要求，一并挂到其后的正文单元上。
     _SHOT_HEADING_RE = re.compile(
-        r"^\s*[【\[]\s*(\d+)\s*(?:s|S|秒)?\s*[—\-–~至到]\s*(\d+)\s*(?:s|S|秒)?\s*[|｜/、]\s*([^】\]]{1,30}?)\s*[】\]]\s*$"
+        r"^\s*[【\[]\s*(\d+)\s*(?:s|S|秒)?\s*[—\-–~至到]\s*(\d+)\s*(?:s|S|秒)?\s*([^】\]]{0,40}?)\s*[】\]]\s*$"
     )
+
+    @staticmethod
+    def _shot_hint(text: str) -> str:
+        """标题里对镜头的要求：分隔符之后的部分；没有分隔符时是时间范围之后的全部内容。"""
+        value = str(text or "").strip().strip("*# ")
+        if not value:
+            return ""
+        return re.split(r"[|｜]", value)[-1].strip(" ·・").strip()
     # 画面描述行行首可能带的标签；去掉标签后剩余文字是该时刻必须呈现的画面
     _VISUAL_LABELS = (
         "画面描述", "场景描述", "环境描述", "动作描述", "镜头描述",
@@ -567,15 +575,42 @@ class StoryboardAgent(AgentInterface):
         if not label:
             return
         bucket.append({"label": label, "text": cls._strip_context_label(raw, cls._OVERLAY_LABELS)})
+        if label == "字幕" and re.fullmatch(r"(?:同旁白|同上|与旁白相同|旁白同步)[。.]?", str(bucket[-1]["text"]).strip()):
+            # 「字幕：同旁白」：字幕内容就是旁白原文，交给分镜时换成旁白的文字。
+            bucket[-1]["same_as_narration"] = True
 
-    @staticmethod
-    def _attach_unit_context(unit: dict, visual: List[str], overlays: List[dict], shot_hint: str) -> None:
+    @classmethod
+    def _attach_same_as_narration(cls, bucket: List[dict], units: List[dict]) -> None:
+        """「字幕：同旁白」紧跟在旁白后面时，字幕内容并入那个旁白单元，不留给后面的镜头。"""
+        if bucket and bucket[-1].get("same_as_narration") and units and units[-1].get("is_narration"):
+            bucket.pop()
+            # 旁白被拆成几段时，每一段都带上自己那部分字幕。
+            source_id = units[-1].get("source_unit_id")
+            for unit in reversed(units):
+                if unit.get("source_unit_id") != source_id:
+                    break
+                unit.setdefault("overlays", []).append({"label": "字幕", "text": cls._narration_text(unit)})
+
+    @classmethod
+    def _narration_text(cls, unit: dict) -> str:
+        """旁白单元的旁白原文（去掉「旁白：」行首标签）。"""
+        return cls._strip_context_label(
+            str(unit.get("spoken_text") or unit.get("text") or "").strip(),
+            ("旁白", "画外音", "独白", "Narration", "VO"),
+        ).strip("“”\"'")
+
+    @classmethod
+    def _attach_unit_context(cls, unit: dict, visual: List[str], overlays: List[dict], shot_hint: str) -> None:
         """把挂起的画面要求、叠加层与镜头要求并入一个正文单元。"""
         if visual:
             existing = str(unit.get("visual_context") or "").strip()
             unit["visual_context"] = "；".join(part for part in [existing, *visual] if part)
         if overlays:
-            unit["overlays"] = list(unit.get("overlays") or []) + [dict(item) for item in overlays]
+            for item in overlays:
+                entry = dict(item)
+                if entry.pop("same_as_narration", None) and unit.get("is_narration"):
+                    entry["text"] = cls._narration_text(unit) or entry.get("text", "")
+                unit.setdefault("overlays", []).append(entry)
         if shot_hint and not unit.get("shot_hint"):
             unit["shot_hint"] = shot_hint
 
@@ -897,6 +932,11 @@ class StoryboardAgent(AgentInterface):
                         scene_key += 1
                         flush_pending_to_previous()
                         scene_characters = cls._match_characters(line, character_names)
+            if annotation and annotation.get("block_timecode"):
+                # 剧本自带的镜头或段落标题在导入时已从正文移除：它的时间范围与镜头要求记在这一行上。
+                block_timecode, block_key = int(annotation.get("block_timecode") or 0), block_key + 1
+                if annotation.get("shot_hint"):
+                    pending_shot_hint = str(annotation["shot_hint"])
             if annotation and annotation.get("type") in {
                 "heading",
                 "meta",
@@ -907,6 +947,7 @@ class StoryboardAgent(AgentInterface):
                 if annotation.get("type") == "subtitle":
                     # 字幕行不单独成单元，但必须交给分镜：挂到下一个正文单元，由镜头描述承载。
                     cls._queue_overlay(pending_overlays, line, "subtitle")
+                    cls._attach_same_as_narration(pending_overlays, units)
                 if annotation.get("type") == "heading":
                     # 场景标题即边界：上一场挂着的画面要求并入上一场的最后一个单元，不得泄漏到新场景
                     flush_pending_to_previous()
@@ -944,7 +985,7 @@ class StoryboardAgent(AgentInterface):
             if (annotation and annotation.get("type") == "shot_heading") or heading_match:
                 pending_shot_hint = str(
                     (annotation or {}).get("shot_hint")
-                    or (heading_match.group(3).strip() if heading_match else "")
+                    or (cls._shot_hint(heading_match.group(3)) if heading_match else "")
                     or ""
                 )
                 try:
@@ -963,6 +1004,7 @@ class StoryboardAgent(AgentInterface):
                 stripped, flags=re.I,
             ):
                 cls._queue_overlay(pending_overlays, line)
+                cls._attach_same_as_narration(pending_overlays, units)
                 annotated_lines.append(line)
                 continue
 
@@ -990,6 +1032,7 @@ class StoryboardAgent(AgentInterface):
             ):
                 # 叠加层与界面文字不产生剧本单元，但必须交给分镜：挂到下一个正文单元，由镜头描述承载。
                 cls._queue_overlay(pending_overlays, line, str(annotation.get("type") or ""))
+                cls._attach_same_as_narration(pending_overlays, units)
                 annotated_lines.append(line)
                 continue
 

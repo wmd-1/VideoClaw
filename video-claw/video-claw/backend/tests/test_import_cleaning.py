@@ -143,7 +143,8 @@ def test_model_decisions_guardrails():
 
 
 def test_model_non_content_majority_falls_back():
-    text = "\n".join([f"小陈：第{i}句台词。" for i in range(4)])
+    # 模型要删掉的字数超过正文的一半：整体回退，一行都不删
+    text = "\n".join([f"第{i}句话。" for i in range(4)])
     result = _clean(text)
     decisions = [{"line": i, "kind": "non_content"} for i in range(4)]
     applied = script_cleaning.apply_model_decisions(result, decisions)

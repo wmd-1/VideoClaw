@@ -8,7 +8,7 @@ Lines to classify (line number | original text):
 {numbered_lines}
 
 Output ONLY a JSON array, no Markdown, no explanation. Each item:
-{{"line": 12, "kind": "dialogue|narration|action|caption|ui_text|non_content", "speaker": "name", "spoken_text": "verbatim spoken fragment", "action_text": "verbatim action fragment", "duration": 5, "reason": "short reason"}}
+{{"line": 12, "kind": "dialogue|narration|action|scene_desc|caption|ui_text|non_content", "speaker": "name", "spoken_text": "verbatim spoken fragment", "action_text": "verbatim action fragment", "duration": 5, "reason": "short reason"}}
 
 Rules:
 1. spoken_text and action_text MUST be verbatim fragments of the original line (no rewriting, no additions or removals); together they MUST cover every non-whitespace character of the line. A leading "Name (tone):" belongs to action_text (it is the speaker prefix, not dialogue), and spoken_text contains only the text after the colon.
@@ -17,4 +17,4 @@ Rules:
 4. Captions and sound-effect notes use kind caption with duration 0.
 5. Titles, model commentary, production notes and other non-story text use non_content.
 6. When a line starts with "Name (tone): text", kind is dialogue, speaker is the name, action_text is "Name (tone):" and spoken_text is the text after the colon. When "Name (tone):" appears inside the line after an action, the part before is action_text and the part after is spoken_text.
-7. Lines without dialogue use kind action and an empty spoken_text.
+7. Lines without dialogue: when the line describes the picture at that moment (what the shot should show, what people in it are doing; it often accompanies narration), use kind scene_desc with empty spoken_text and action_text and duration 0 (it is shown together with the neighbouring dialogue or narration and is not timed on its own). Other lines without dialogue use kind action and an empty spoken_text.

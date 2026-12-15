@@ -216,7 +216,7 @@ def test_paraphrase_with_long_insertions_is_not_treated_as_written():
 
 def test_model_can_still_delete_labelled_non_content():
     note = "出品方：某某银行某某支行普惠金融部，仅供内部培训使用，请勿对外传播。"
-    result = script_cleaning.clean_script(note + "\n老板：“你好。”")
+    result = script_cleaning.clean_script(note + "\n老板：“你好。”\n客户经理：“请问需要办理什么业务？”\n老板：“想了解一下经营贷款。”")
     applied = script_cleaning.apply_model_decisions(result, [
         {"line": 0, "kind": "non_content"},
         {"line": 1, "kind": "dialogue", "speaker": "老板", "spoken_text": "你好。", "action_text": "老板：", "duration": 2},
@@ -235,21 +235,119 @@ def test_design_prompt_carries_visual_requirements():
     assert "visual_context" in prompt
 
 
-def test_shot_heading_is_kept_locked_and_parsed():
+def test_shot_heading_is_removed_and_parsed():
     text = "【0—4秒｜中景】\n画面：老板翻看贷款介绍页。\n老板：“那要准备什么材料？”"
     result = script_cleaning.clean_script(text)
-    infos = [result.line_info[position] for position in sorted(result.line_info)]
-    assert infos[0]["kind"] == "shot_heading"
-    assert infos[0]["timecode"] == 4
-    assert infos[0]["shot_hint"] == "中景"
-    # 剧本自带的镜头标题是分镜设计：模型不能把它判成非正文删掉
-    applied = script_cleaning.apply_model_decisions(result, [{"line": 0, "kind": "non_content"}])
-    assert applied["applied"] is False or applied.get("removed", 0) == 0
-    assert "【0—4秒｜中景】" in result.clean_lines
+    # 标题本身不留在正文里；时间范围与镜头要求挂在它后面的第一行正文上
+    assert "【0—4秒｜中景】" not in result.clean_lines
+    info = result.line_info[0]
+    assert (info["kind"], info["block_timecode"], info["shot_hint"]) == ("scene_desc", 4, "中景")
+    assert result.summary["removed"][0]["kind"] == "shot_heading"
     # 不带「秒」、用半角括号的写法同样识别
     variant = script_cleaning.clean_script("[4-9s | 双人镜头]\n客户经理：“可以了解经营贷款。”")
-    first = variant.line_info[sorted(variant.line_info)[0]]
-    assert (first["timecode"], first["shot_hint"]) == (5, "双人镜头")
+    first = variant.line_info[0]
+    assert (first["block_timecode"], first["shot_hint"]) == (5, "双人镜头")
+
+
+def test_structural_lines_do_not_stay_in_the_script():
+    # 分镜式上传剧本：标题、章节名、时间段标题、单独成行的「画面」都不留在正文里
+    result = script_cleaning.clean_script(STRUCTURAL_SCRIPT)
+    position = result.clean_lines.index("一、视频整体定位")
+    applied = script_cleaning.apply_model_decisions(result, [{"line": position, "kind": "non_content"}])
+    assert applied["removed"] == 1
+    text = "\n".join(result.clean_lines)
+    for leftover in ("宣传视频脚本", "一、视频整体定位", "完整分镜脚本", "【0-20秒", "【21-45秒", "风格："):
+        assert leftover not in text, leftover
+    assert not any(line.strip() in ("画面", "画面：") for line in result.clean_lines)
+    kinds = {item["kind"] for item in result.summary["removed"]}
+    assert {"title", "meta", "section_heading", "shot_heading"} <= kinds
+    # 时间段标题虽然不留在正文里，时间范围与镜头要求挂在它后面的第一行正文上
+    blocks = [
+        (info["block_timecode"], info["shot_hint"])
+        for info in result.line_info.values() if info.get("block_timecode")
+    ]
+    assert blocks == [(20, "大场景开篇"), (24, "会议室研讨场景")]
+
+
+def test_model_decides_headings_but_not_story_sentences():
+    # 以模型的判断为主：章节名、标题交给模型删除；以句号结尾的完整句子是剧情内容，不交给模型删除
+    story = "老板在收银台清点订单，旁边摆着烤箱采购报价单，眉头微微皱起。"
+    assert script_cleaning._non_content_allowed("一、视频整体定位") is True
+    assert script_cleaning._non_content_allowed("【0-20秒 开篇·观大势 立格局｜大场景开篇】") is True
+    assert script_cleaning._non_content_allowed(story) is False
+    result = script_cleaning.clean_script("一、视频整体定位\n" + story)
+    position = result.clean_lines.index("一、视频整体定位")
+    applied = script_cleaning.apply_model_decisions(result, [
+        {"line": position, "kind": "non_content"},
+        {"line": position + 1, "kind": "non_content"},
+    ])
+    assert applied["removed"] == 1
+    assert [line for line in result.clean_lines if line.strip()] == [story]
+
+
+def test_model_cannot_delete_or_reclassify_speaker_lines():
+    # 规则层已认出说话人的台词行：模型既不能删除，也不能改成画面描述
+    result = script_cleaning.clean_script("旁白：\n小微经营贷支持小生意稳步成长。\n老板：“订单越来越多。”")
+    applied = script_cleaning.apply_model_decisions(result, [
+        {"line": 0, "kind": "non_content"},
+        {"line": 1, "kind": "scene_desc"},
+    ])
+    assert applied["applied"] is True and applied["removed"] == 0
+    assert len([line for line in result.clean_lines if line.strip()]) == 2
+    assert "scene_desc" not in {info["kind"] for info in result.line_info.values()}
+
+
+def test_many_short_headings_do_not_trigger_fallback():
+    # 「删除超过一半就全部作废」按字数计算：标题行数量多但都很短，不应作废模型的删除
+    text = "\n".join(
+        ["【第%d段】" % index for index in range(6)]
+        + ["旁白：丽水分行搭建省行指导、分行统筹、专人执行三级联动体系，通过周例会与月度复盘形成闭环管理。"]
+    )
+    result = script_cleaning.clean_script(text)
+    applied = script_cleaning.apply_model_decisions(
+        result, [{"line": index, "kind": "non_content"} for index in range(6)],
+    )
+    assert applied["applied"] is True and applied["removed"] == 6
+    assert result.summary.get("model_fallback") is None
+
+
+def test_label_prefixed_line_accepts_spoken_only_fragment():
+    # 模型只返回「旁白：」之后的台词时同样算覆盖，时长建议不再被拒
+    spoken = "丽水分行搭建省行指导、分行统筹、专人执行三级联动体系。"
+    result = script_cleaning.clean_script("旁白：" + spoken)
+    applied = script_cleaning.apply_model_decisions(result, [
+        {"line": 0, "kind": "narration", "spoken_text": spoken, "action_text": "", "duration": 7},
+    ])
+    assert applied["accepted"] == 1
+    assert result.line_info[0]["model_duration"] == 7
+
+
+def test_model_scene_desc_attaches_picture_to_the_next_unit():
+    # 模型把没有前缀的画面描述判为 scene_desc：与后面的旁白同时呈现，不单独成一个镜头
+    picture = "大型会议室全景，团队端坐研讨、投屏展示债券市场行情。"
+    result = script_cleaning.clean_script(picture + "\n旁白：在具体做法上，丽水分行采用三级联动下沉县域市场。")
+    applied = script_cleaning.apply_model_decisions(result, [{"line": 0, "kind": "scene_desc", "duration": 0}])
+    assert applied["accepted"] == 1
+    assert result.line_info[0]["kind"] == "scene_desc"
+    annotations = [
+        {"line": pos, "type": info["kind"], "speaker": info.get("speaker", "")}
+        for pos, info in result.line_info.items()
+    ]
+    units = _annotate(result.clean_lines, annotations)
+    assert len(units) == 1 and units[0]["is_narration"]
+    assert units[0]["visual_context"] == picture
+
+
+def test_same_as_narration_caption_uses_narration_text():
+    # 「字幕：同旁白」：字幕内容是旁白原文；旁白被拆成几段时，每一段带上自己那部分字幕
+    narration = "旁白：" + "丽水分行搭建省行指导、分行统筹、专人执行三级联动体系，通过周例会与月度复盘形成闭环管理。" * 2
+    for annotations in (None, [{"line": 0, "type": "narration"}, {"line": 1, "type": "subtitle"}]):
+        units = _annotate([narration, "字幕：同旁白"], annotations)
+        assert len(units) > 1
+        captions = [overlay["text"] for unit in units for overlay in unit.get("overlays") or []]
+        assert len(captions) == len(units)
+        assert "".join(captions).replace(" ", "") == narration.split("：", 1)[1]
+        assert all("旁白" not in text for text in captions)
 
 
 def test_shot_heading_sets_shot_hint_and_block_time():
@@ -301,6 +399,29 @@ REAL_SCRIPT = "\n".join([
     "字幕：“贷款需审核。”",
 ])
 
+STRUCTURAL_SCRIPT = "\n".join([
+    "柜台债业务竞赛宣传视频脚本（2分50秒 ）",
+    "",
+    "一、视频整体定位",
+    "风格：宏大纪实、专业稳健",
+    "二、完整分镜脚本（含画面+旁白+字幕+时长）",
+    "【0-20秒 开篇·观大势 立格局｜大场景开篇】",
+    "画面",
+    "清晨银行总部大楼全景、玻璃幕墙光影、城市金融天际线空镜。",
+    "",
+    "旁白：",
+    "丽水分行搭建省行指导、分行统筹、专人执行三级联动体系。",
+    "",
+    "字幕：同旁白",
+    "",
+    "【21-45秒 谋布局·集体研讨定策｜会议室研讨场景】",
+    "",
+    "大型会议室全景，团队端坐研讨。",
+    "",
+    "旁白：丽水分行采用三级联动下沉县域市场。",
+    "",
+])
+
 
 def test_real_import_pipeline_hands_every_visual_line_to_storyboard(monkeypatch):
     """走真实导入管线（模型打桩）：每一行画面要求与叠加层都能在分镜单元上找到。"""
@@ -340,6 +461,8 @@ def test_real_import_pipeline_hands_every_visual_line_to_storyboard(monkeypatch)
         assert expected in visuals
     overlays = [overlay for unit in units for overlay in unit.get("overlays") or []]
     assert any("贷款需审核" in overlay["text"] for overlay in overlays)
-    # 剧本自带的镜头标题保留下来，并把镜头要求挂到了后面的台词上
-    assert "【0—4秒｜中景】" in artifact["meta"]["original_text"]
+    # 剧本自带的镜头标题不留在正文里，时间范围与镜头要求挂到了后面的台词上
+    assert "【0—4秒｜中景】" not in artifact["meta"]["original_text"]
     assert [unit["shot_hint"] for unit in units if unit["shot_hint"]] == ["中景", "双人镜头"]
+    # 第二个标题之后没有新的标题，后面的旁白仍属于「4—9秒」这一段
+    assert [unit["block_timecode"] for unit in units if unit.get("block_timecode")] == [4, 5, 5]

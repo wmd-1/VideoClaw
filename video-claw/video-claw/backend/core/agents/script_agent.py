@@ -1272,12 +1272,14 @@ class ScriptWriterAgent(AgentInterface):
                 item["overlay"] = True
             elif info.get("kind") in ("scene_desc", "heading", "placeholder", "shot_heading"):
                 item["type"] = info["kind"]
-                if info["kind"] == "shot_heading" and info.get("shot_hint"):
-                    # 剧本自带的镜头标题：时间范围与镜头要求交给分镜读取。
-                    item["shot_hint"] = info["shot_hint"]
             item["kind"] = info.get("kind")
             if info.get("timecode") is not None:
                 item["timecode"] = int(info["timecode"])
+            if info.get("block_timecode"):
+                # 剧本自带的镜头或段落标题已从正文移除：它的时间范围与镜头要求记在这一行正文上。
+                item["block_timecode"] = int(info["block_timecode"])
+                if info.get("shot_hint"):
+                    item["shot_hint"] = info["shot_hint"]
             if info.get("speaker"):
                 item["speaker"] = info["speaker"]
             if info.get("spoken_text"):
@@ -1294,8 +1296,11 @@ class ScriptWriterAgent(AgentInterface):
         if label_seconds is None:
             label_seconds = duration_target.clamp_target_seconds(meta.get("target_duration_seconds"))
         if label_seconds is None:
-            # 规格：没有时长标签时，取表格时间码之和作为目标。
-            timecode_total = sum(int(info.get("timecode") or 0) for info in cleaning.line_info.values())
+            # 规格：没有时长标签时，取表格时间码与剧本自带镜头标题的时间范围之和作为目标。
+            timecode_total = sum(
+                int(info.get("timecode") or info.get("block_timecode") or 0)
+                for info in cleaning.line_info.values()
+            )
             if timecode_total > 0:
                 label_seconds = duration_target.clamp_target_seconds(timecode_total)
         resolved_target = duration_target.resolve_target_duration(
