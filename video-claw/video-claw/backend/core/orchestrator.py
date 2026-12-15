@@ -2316,6 +2316,74 @@ class WorkflowEngine:
             result.setdefault(number, set()).update(ids)
         return result
 
+    @classmethod
+    def _orphan_segment_ids(cls, previous_storyboard: Any, new_storyboard: Any) -> Set[str]:
+        """按集对比新旧分镜，返回已消失的 segment_id。
+
+        只在两边都出现的集内判定：局部 payload（仅含部分集）不会误清其它集的引用。
+        """
+        old_by_ep = cls._storyboard_segments_by_episode(previous_storyboard)
+        new_by_ep = cls._storyboard_segments_by_episode(new_storyboard)
+        orphan_ids: Set[str] = set()
+        for number, new_ids in new_by_ep.items():
+            orphan_ids |= old_by_ep.get(number, set()) - new_ids
+        return orphan_ids
+
+    def _prune_downstream_orphans(self, state: WorkflowState, orphan_ids: Set[str]) -> Dict[str, int]:
+        """移除已删除分镜片段在下游产物中的孤儿引用（scenes / items / clips）。
+
+        只删除产物引用，MUST NOT 删除磁盘文件或媒体记录；仍存在片段的 selected/versions 原样保留。
+        """
+        removed: Dict[str, int] = {}
+        if not orphan_ids:
+            return removed
+        containers = (
+            (WorkflowStage.REFERENCE_GENERATION, "scenes"),
+            (WorkflowStage.PROMPT_REWRITE, "items"),
+            (WorkflowStage.VIDEO_GENERATION, "clips"),
+        )
+        for stage, list_key in containers:
+            # 禁用阶段不创建键；已有隐藏参考图仍参与孤儿清理。
+            if stage not in get_stage_order() and not (
+                stage == WorkflowStage.REFERENCE_GENERATION
+                and isinstance(state.artifacts.get(stage.value), dict)
+                and bool(state.artifacts.get(stage.value))
+            ):
+                continue
+            key = stage.value
+            artifact = state.artifacts.get(key)
+            items = artifact.get(list_key) if isinstance(artifact, dict) else None
+            if not isinstance(items, list):
+                continue
+            kept = [
+                item for item in items
+                if not (isinstance(item, dict) and str(item.get("id") or "") in orphan_ids)
+            ]
+            if len(kept) != len(items):
+                removed[key] = len(items) - len(kept)
+                artifact[list_key] = kept
+                state.artifacts[key] = artifact
+        return removed
+
+    def _after_storyboard_edit(
+        self,
+        state: WorkflowState,
+        previous_storyboard: Any,
+        new_storyboard: Any,
+    ) -> Dict[str, Any]:
+        """分镜人工编辑（如删除片段）后的下游收尾：清理已消失片段的孤儿引用。
+
+        只删产物引用、不删磁盘文件；不伪造阶段状态。成片含已删片段时仅打 stale 提示。
+        """
+        orphan_ids = self._orphan_segment_ids(previous_storyboard, new_storyboard)
+        removed = self._prune_downstream_orphans(state, orphan_ids)
+        if orphan_ids:
+            self._mark_hidden_reference_stale(state, reason="storyboard_edit")
+            self._mark_final_videos_stale(state)
+        if removed:
+            logger.info("[storyboard-edit] 清理已删除片段的下游引用：%s（磁盘文件保留）", removed)
+        return {"orphan_ids": sorted(orphan_ids), "removed": removed}
+
     def _prune_downstream_items_for_episodes(
         self,
         state: WorkflowState,
@@ -2345,34 +2413,7 @@ class WorkflowEngine:
         for number in episodes:
             orphan_ids |= old_by_ep.get(number, set()) - all_new_ids
 
-        removed: Dict[str, int] = {}
-        if orphan_ids:
-            containers = (
-                (WorkflowStage.REFERENCE_GENERATION, "scenes"),
-                (WorkflowStage.PROMPT_REWRITE, "items"),
-                (WorkflowStage.VIDEO_GENERATION, "clips"),
-            )
-            for stage, list_key in containers:
-                # 禁用阶段不创建键；已有隐藏参考图仍参与孤儿清理。
-                if stage not in get_stage_order() and not (
-                    stage == WorkflowStage.REFERENCE_GENERATION
-                    and isinstance(state.artifacts.get(stage.value), dict)
-                    and bool(state.artifacts.get(stage.value))
-                ):
-                    continue
-                key = stage.value
-                artifact = state.artifacts.get(key)
-                items = artifact.get(list_key) if isinstance(artifact, dict) else None
-                if not isinstance(items, list):
-                    continue
-                kept = [
-                    item for item in items
-                    if not (isinstance(item, dict) and str(item.get("id") or "") in orphan_ids)
-                ]
-                if len(kept) != len(items):
-                    removed[key] = len(items) - len(kept)
-                    artifact[list_key] = kept
-                    state.artifacts[key] = artifact
+        removed: Dict[str, int] = self._prune_downstream_orphans(state, orphan_ids)
 
         self._mark_downstream_reconfirm(
             state,
@@ -2609,6 +2650,8 @@ class WorkflowEngine:
 
         # 案例 2: 分镜生成或修改同步到参考图、视频阶段 (Storyboard -> Ref/Video)
         if stage == WorkflowStage.STORYBOARD:
+            # 同步前取旧分镜：人工修改/重跑删掉片段时，收尾按「旧−新 segment_id」清理下游孤儿引用
+            previous_storyboard = state.artifacts.get(WorkflowStage.STORYBOARD.value)
             episodes = payload.get("episodes", []) if isinstance(payload, dict) else payload
             if not isinstance(episodes, list):
                 return
@@ -2746,6 +2789,10 @@ class WorkflowEngine:
                         if isinstance(item, dict) and item.get("id") in synced_ids and item.get("status") == "done":
                             item["status"] = "pending"
                     state.artifacts[pr_key] = pr_art
+
+            # (D) 已从分镜删除的片段：清理下游可见产物中的孤儿引用（只删引用，不删媒体文件）。
+            # 不做成片"失效重做"标记、不改其它阶段状态：手动编辑沿用既有的待确认/重算口径。
+            self._after_storyboard_edit(state, previous_storyboard, {"episodes": episodes})
 
     def _recalculate_all_statuses(self, state: WorkflowState):
         """
@@ -4316,6 +4363,10 @@ class WorkflowEngine:
         # 不能信任请求体里的旧值（R15）。
         rebuild_script_ranges = False
         rebuild_script_annotations = False
+        # 分镜人工编辑（PATCH）前的旧产物快照：收尾用于按「旧−新 segment_id」清理下游孤儿引用
+        previous_storyboard = (
+            copy.deepcopy(state.artifacts.get(stage)) if stage == "storyboard" else None
+        )
         if stage == "script_generation":
             # 取消请求显式携带 pending_revision / pending_review；正文级编辑使预览失效；
             # 仅改 title/logline 等元信息时保留预览（与内容指纹口径一致）。
@@ -4580,6 +4631,9 @@ class WorkflowEngine:
             current.update(body)
         else:
             state.artifacts[stage] = body
+
+        if stage == "storyboard":
+            self._after_storyboard_edit(state, previous_storyboard, state.artifacts.get(stage))
 
         if rebuild_script_ranges:
             final_art = state.artifacts.get(stage)

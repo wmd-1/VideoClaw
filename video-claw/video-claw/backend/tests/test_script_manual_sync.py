@@ -731,6 +731,135 @@ def test_storyboard_rerun_prunes_orphan_items_and_marks_downstream(monkeypatch, 
     assert _art(sid, "post_production")["final_videos"], "成片产物不被清空"
 
 
+def test_manual_storyboard_delete_prunes_orphan_downstream_items(monkeypatch, tmp_path):
+    """人工修改分镜删除整段（modified_storyboard）：下游孤儿引用被清理，后期不再消费已删片段。"""
+    from core.consumption import plan_targets
+
+    sid = _session()
+    script = _script()
+    for item in script["characters"]:
+        item["character_id"] = f"char_{item['name']}"
+    _seed(
+        sid,
+        script=script,
+        stage2=_stage2([("char_甲", "甲")], [("set_大厅", "大厅")]),
+        storyboard=_storyboard({1: ["seg_01_01", "seg_01_02"]}),
+        reference={
+            "scenes": [
+                {"id": seg, "name": f"片段_{seg}", "episode": 1, "description": "画面",
+                 "selected": _media(f"{seg}.png"), "versions": [_media(f"{seg}.png")], "status": "done"}
+                for seg in ("seg_01_01", "seg_01_02")
+            ]
+        },
+        rewrite={"items": [
+            {"id": seg, "status": "done", "rewritten_prompt": f"{seg} 改写"}
+            for seg in ("seg_01_01", "seg_01_02")
+        ]},
+        clips={"clips": [
+            {"id": seg, "name": f"片段_{seg}", "episode": 1, "description": "画面", "duration": 5,
+             "selected": _media(f"{seg}.mp4"), "versions": [_media(f"{seg}.mp4")], "status": "done"}
+            for seg in ("seg_01_01", "seg_01_02")
+        ]},
+        post={"final_videos": [{"name": "成片", "path": _media("final.mp4"), "episode": 1}]},
+        statuses=ALL_DONE_STATUSES,
+        current_stage=WorkflowStage.STORYBOARD,
+    )
+    # 真实磁盘文件：孤儿清理只移引用，不得删文件
+    disk = tmp_path / "code" / "result" / "_media" / "seg_01_02.png"
+    disk.parent.mkdir(parents=True, exist_ok=True)
+    disk.write_bytes(b"legacy-image")
+    monkeypatch.setitem(
+        workflow_engine.agent_factories, WorkflowStage.STORYBOARD, lambda: StoryboardAgent()
+    )
+
+    edited = _storyboard({1: ["seg_01_01"]})
+    _run_storyboard(sid, {"modified_storyboard": edited["episodes"]})
+
+    state = _state(sid)
+    scenes = _art(sid, "reference_generation")["scenes"]
+    items = _art(sid, "prompt_rewrite")["items"]
+    clips = _art(sid, "video_generation")["clips"]
+    assert [s["id"] for s in scenes] == ["seg_01_01"], "孤儿参考图引用被移除"
+    assert [i["id"] for i in items] == ["seg_01_01"], "孤儿改写条目被移除"
+    assert [c["id"] for c in clips] == ["seg_01_01"], "孤儿视频片段被移除"
+    # 仍存在片段的选择与版本原样保留（不静默换版）
+    assert scenes[0]["selected"] == _media("seg_01_01.png")
+    assert clips[0]["selected"] == _media("seg_01_01.mp4")
+    assert clips[0]["versions"] == [_media("seg_01_01.mp4")]
+    # 只删引用，不删磁盘文件与媒体索引
+    assert disk.exists(), "MUST NOT 删除磁盘文件"
+    assert FileRepo().get_by_public_path(_media("seg_01_02.mp4")) is not None
+    # 后期阶段不再消费/拼接已删除片段（成片仅打 stale 提示，不自动清空）
+    assert [t.item_id for t in plan_targets("post_production", state.artifacts)] == ["seg_01_01"]
+    assert state.stage_progress["post_production"]["stale"] is True
+    assert _art(sid, "post_production")["final_videos"]
+
+    # 用删除后的产物实测后期拼接：已删除片段的已选视频不进入拼接清单
+    from subprocess import CompletedProcess
+    from core.agents.editor_agent import VideoEditorAgent
+
+    runtime = copy.deepcopy(state.artifacts)
+    for clip in runtime["video_generation"]["clips"]:
+        local = tmp_path / f"{clip['id']}.mp4"
+        local.write_bytes(b"clip")
+        clip["selected"] = str(local)
+    captured: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        list_file = cmd[cmd.index("-i") + 1]
+        with open(list_file, encoding="utf-8") as handle:
+            captured["concat_list"] = handle.read()
+        with open(cmd[-1], "wb") as handle:
+            handle.write(b"final")
+        return CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr("core.agents.editor_agent.subprocess.run", fake_run)
+    editor = VideoEditorAgent()
+    editor.execution_root = str(tmp_path / "work")
+    asyncio.run(editor.process({
+        "session_id": sid,
+        "_session_meta": {},
+        "_session_artifacts": runtime,
+    }))
+    assert "seg_01_01.mp4" in captured["concat_list"]
+    assert "seg_01_02" not in captured["concat_list"]
+
+
+def test_storyboard_patch_delete_prunes_orphan_downstream_items():
+    """分镜 PATCH（update_artifact）删除片段同样清理下游孤儿引用。"""
+    sid = _session()
+    _seed(
+        sid,
+        storyboard=_storyboard({1: ["seg_01_01", "seg_01_02"]}),
+        reference={"scenes": [
+            {"id": seg, "episode": 1, "selected": _media(f"{seg}.png"), "versions": [], "status": "done"}
+            for seg in ("seg_01_01", "seg_01_02")
+        ]},
+        rewrite={"items": [
+            {"id": seg, "status": "done", "rewritten_prompt": f"{seg} 改写"}
+            for seg in ("seg_01_01", "seg_01_02")
+        ]},
+        clips={"clips": [
+            {"id": seg, "episode": 1, "selected": _media(f"{seg}.mp4"), "versions": [], "status": "done"}
+            for seg in ("seg_01_01", "seg_01_02")
+        ]},
+        statuses=ALL_DONE_STATUSES,
+        current_stage=WorkflowStage.STORYBOARD,
+    )
+
+    workflow_engine.update_artifact(
+        sid, "storyboard", {"episodes": _storyboard({1: ["seg_01_01"]})["episodes"]},
+    )
+
+    state = _state(sid)
+    assert [s["id"] for s in state.artifacts["reference_generation"]["scenes"]] == ["seg_01_01"]
+    assert [i["id"] for i in state.artifacts["prompt_rewrite"]["items"]] == ["seg_01_01"]
+    assert [c["id"] for c in state.artifacts["video_generation"]["clips"]] == ["seg_01_01"]
+    # 仅改描述/未删除片段时不得误清；局部 payload 不含其它集时不误删
+    for seg in ("seg_01_01",):
+        assert state.artifacts["video_generation"]["clips"][0]["selected"] == _media(f"{seg}.mp4")
+
+
 def test_rerun_prune_skips_disabled_prompt_rewrite(monkeypatch):
     monkeypatch.setattr(Config, "H3_REWRITE_ENABLED", False)
     sid = _session()
