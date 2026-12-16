@@ -18,6 +18,7 @@ from typing import Any, Dict, Optional
 from core.h3_modes import (
     collect_segments,
     current_fingerprint,
+    resolve_duration_contract,
     resolve_grounding_model,
     resolve_style_key,
 )
@@ -30,14 +31,27 @@ def _baseline(artifacts: Dict[str, Any], meta: Dict[str, Any]):
     """返回 (h3_segments, scene_map, style, grounding_model)；缺模型配置时返回 None。"""
     from core.agents.video_agent import VideoDirectorAgent
 
-    try:
-        _mode, video_model = VideoDirectorAgent._select_video_model({}, meta)
-    except Exception as exc:  # noqa: BLE001 - 无法确定模型时不派生，避免误报
-        logger.debug("needs_regeneration 跳过：会话缺少视频模型配置（%s）", exc)
-        return None
+    mode = str(meta.get("video_generation_mode") or "first_frame")
+    dispatch_mode = str(meta.get("video_dispatch_mode") or "").strip().lower()
+    contract = None
+    if dispatch_mode == "auto":
+        # auto 会话按设计不落 video_model：时长口径与 H3/视频阶段同源（池契约）。
+        # 池暂不可用时跳过派生，避免退回 H3 默认区间造成全量误标。
+        contract = resolve_duration_contract({}, meta, mode)
+        if contract is None:
+            logger.debug("needs_regeneration 跳过：auto 会话无法解析视频资源池契约")
+            return None
+        video_model = ""
+    else:
+        try:
+            _mode, video_model = VideoDirectorAgent._select_video_model({}, meta)
+        except Exception as exc:  # noqa: BLE001 - 无法确定模型时不派生，避免误报
+            logger.debug("needs_regeneration 跳过：会话缺少视频模型配置（%s）", exc)
+            return None
     segments = collect_segments(
         artifacts.get("storyboard", {}), model=video_model,
         session_override=meta.get("video_duration"),
+        contract=contract,
     )
     scene_map = {
         item.get("id"): item

@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -59,6 +60,67 @@ class VideoSubmissionRejected(RuntimeError):
     def __init__(self, message: str, *, status_code: int = 0) -> None:
         super().__init__(message)
         self.status_code = int(status_code or 0)
+
+
+_URL_RE = re.compile(r"https?://[^\s\"'<>\\]+")
+_BEARER_RE = re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=-]+")
+_SECRET_FIELD_RE = re.compile(
+    r"(?i)(\"?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
+    r"authorization|secret|password|passwd|token)\"?\s*[:=]\s*\"?)([^\s\",;&}\]]+)"
+)
+_SK_TOKEN_RE = re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{8,}")
+
+
+def _redact_url(url: str) -> str:
+    """尽力去除 URL 中可能带凭据/签名的部分（userinfo、查询串、片段）。"""
+    value = url.split("#", 1)[0]
+    scheme, sep, rest = value.partition("://")
+    if not sep:
+        return value
+    authority_end = len(rest)
+    for marker in ("/", "?", "#"):
+        index = rest.find(marker)
+        if index != -1:
+            authority_end = min(authority_end, index)
+    authority = rest[:authority_end]
+    if "@" in authority:
+        # userinfo（如 http://user:pass@host）整体遮蔽，避免账号口令进入日志
+        authority = "***@" + authority.rsplit("@", 1)[1]
+    tail = rest[authority_end:]
+    base, query_sep, _query = tail.partition("?")
+    if query_sep:
+        tail = base + "?..."
+    return f"{scheme}://{authority}{tail}"
+
+
+def redact_submission_text(text: Any, limit: int = 200) -> str:
+    """提交失败原因脱敏（尽力而为，不承诺覆盖任意上游自定义字段）。
+
+    去除 URL userinfo/查询串/片段（预签名）、Bearer、常见凭据字段与 sk- 令牌后再截断；
+    依赖字段名/URL 结构的启发式规则，上游若返回非标准格式的敏感字段仍需谨慎评估暴露面。
+    """
+    value = str(text or "")
+    value = _URL_RE.sub(lambda match: _redact_url(match.group(0)), value)
+    value = _BEARER_RE.sub(r"\1 ***", value)
+    value = _SECRET_FIELD_RE.sub(r"\1***", value)
+    value = _SK_TOKEN_RE.sub("sk-***", value)
+    value = value.replace("\r", " ").replace("\n", " ").strip()
+    return value[:limit]
+
+
+def _attempt_summary(attempts: List[Dict[str, str]], limit: int = 3) -> str:
+    if not attempts:
+        return ""
+    shown = attempts[-limit:]
+    text = " | ".join(f"{item.get('variant') or '-'}: {item.get('reason') or '-'}" for item in shown)
+    if len(attempts) > limit:
+        text = f"（共{len(attempts)}次，仅列最近{limit}次）{text}"
+    return redact_submission_text(text, 1000)
+
+
+def _with_attempts(message: str, attempts: List[Dict[str, str]]) -> str:
+    summary = _attempt_summary(attempts)
+    return f"{message}；尝试记录：{summary}" if summary else message
 
 
 _FORM_LABELS = {
@@ -187,6 +249,7 @@ class CustomVideoClient:
         # vllm-omni：默认异步；仅显式 sync 才尝试 /videos/sync（池外排障）。
         # 只有 404/405 或连接阶段明确未发出才允许回退 async；读超时/断连/5xx
         # 属于未知提交，必须直接失败，不能再 POST 一个异步任务。
+        prior_attempts: List[Dict[str, str]] = []
         if self._protocol == "vllm-omni" and self._api_mode == "sync":
             sync_error = self._try_sync_generate(
                 prompt=prompt,
@@ -205,6 +268,7 @@ class CustomVideoClient:
             )
             if sync_error is None:
                 return self._sync_remote_identifier(save_path)
+            prior_attempts.append({"variant": "sync", "reason": sync_error})
             logger.info("vllm-omni sync unavailable (%s); falling back to async job flow", sync_error)
         job = self._create_job(
             prompt=prompt,
@@ -220,6 +284,7 @@ class CustomVideoClient:
             protocol_fields=protocol_fields,
             json_fields=json_fields,
             drop_size=drop_size,
+            prior_attempts=prior_attempts,
         )
         job_id = self._extract_job_id(job)
         logger.info(
@@ -976,7 +1041,12 @@ class CustomVideoClient:
         task = self._task_for_input(image_path, last_image_path, refs)
         tail_only = bool(last_image_path) and not image_path
         last_error = ""
-        for field_spec in self._image_file_specs(image_path, last_image_path, reference_image_paths, reference_video_paths):
+        attempts: List[Dict[str, str]] = []
+        specs = self._image_file_specs(
+            image_path, last_image_path, reference_image_paths, reference_video_paths
+        )
+        for index, field_spec in enumerate(specs, 1):
+            variant = f"sync[{index}]"
             if task != "fl2va":
                 frame_indices = None
             elif tail_only:
@@ -994,33 +1064,67 @@ class CustomVideoClient:
                     drop_size=drop_size,
                 )
             except (httpx.HTTPError, OSError) as exc:
+                reason = redact_submission_text(f"{type(exc).__name__}: {exc}", 200)
+                attempts.append({"variant": variant, "reason": reason})
                 if classify_submit_exception(exc) == SUBMIT_UNKNOWN:
-                    raise VideoSubmissionUnknown(
+                    logger.warning(
+                        "vllm-omni sync attempt failed variant=%s outcome=unknown reason=%s",
+                        variant, reason,
+                    )
+                    raise VideoSubmissionUnknown(_with_attempts(
                         f"vllm-omni sync 提交结果未知（{type(exc).__name__}），"
-                        "禁止自动改发异步任务"
-                    ) from exc
-                last_error = str(exc)
+                        "禁止自动改发异步任务",
+                        attempts,
+                    )) from exc
+                logger.warning(
+                    "vllm-omni sync attempt failed variant=%s outcome=retryable reason=%s",
+                    variant, reason,
+                )
+                last_error = reason
                 continue
             if response.status_code >= 400:
-                last_error = f"HTTP {response.status_code}: {response.text[:200]}"
+                body = redact_submission_text(response.text, 200)
+                last_error = f"HTTP {response.status_code}: {body}"
+                attempts.append({"variant": variant, "reason": last_error})
                 if response.status_code in (404, 405):
+                    logger.warning(
+                        "vllm-omni sync unavailable (HTTP %s): %s",
+                        response.status_code, last_error,
+                    )
                     return last_error  # 端点不存在：可安全回退异步
                 if response.status_code >= 500:
-                    raise VideoSubmissionUnknown(
-                        f"vllm-omni sync 创建返回 {response.status_code}，"
-                        "无法判断是否已受理，禁止自动改发异步任务"
+                    logger.warning(
+                        "vllm-omni sync attempt failed variant=%s outcome=unknown status=%s response=%s",
+                        variant, response.status_code, body,
                     )
-                response.raise_for_status()  # 明确 4xx 拒绝：不回退、不重发
+                    raise VideoSubmissionUnknown(_with_attempts(
+                        f"vllm-omni sync 创建返回 {response.status_code}，"
+                        f"无法判断是否已受理：{body}，禁止自动改发异步任务",
+                        attempts,
+                    ))
+                logger.warning(
+                    "vllm-omni sync attempt failed variant=%s outcome=rejected status=%s response=%s",
+                    variant, response.status_code, body,
+                )
+                raise VideoSubmissionRejected(_with_attempts(
+                    f"vllm-omni sync 创建被拒绝（HTTP {response.status_code}）: {body}",
+                    attempts,
+                ), status_code=response.status_code)
             content_type = response.headers.get("content-type", "")
             if "video" in content_type or "octet-stream" in content_type:
                 with open(save_path, "wb") as handle:
                     handle.write(response.content)
                 return None
-            raise VideoSubmissionUnknown(
+            attempts.append({
+                "variant": variant,
+                "reason": f"HTTP {response.status_code} 无视频内容（content-type={content_type or 'empty'}）",
+            })
+            raise VideoSubmissionUnknown(_with_attempts(
                 f"vllm-omni sync 返回成功但无视频内容（content-type={content_type or 'empty'}），"
-                "提交结果未知"
-            )
-        return last_error or "sync endpoint unavailable"
+                "提交结果未知",
+                attempts,
+            ))
+        return _with_attempts(last_error or "sync endpoint unavailable", attempts)
 
     def _post_sync(
         self,
@@ -1079,6 +1183,7 @@ class CustomVideoClient:
         protocol_fields: Optional[Dict[str, str]] = None,
         json_fields: Optional[Dict[str, Any]] = None,
         drop_size: bool = False,
+        prior_attempts: Optional[List[Dict[str, str]]] = None,
     ) -> Dict[str, Any]:
         refs = self._media_reference_paths(reference_image_paths, reference_video_paths)
         task = self._task_for_input(image_path, last_image_path, refs)
@@ -1111,10 +1216,13 @@ class CustomVideoClient:
                 for index in range(forms)
             ]
             variants = conditions_variants + variants
+        attempts: List[Dict[str, str]] = list(prior_attempts or [])
         last_error = ""
         last_exc: Optional[Exception] = None
         last_status = 0
-        for encoding, field_spec, form_extra in variants:
+        total = len(variants)
+        for index, (encoding, field_spec, form_extra) in enumerate(variants, 1):
+            variant = f"{encoding}{'+params' if form_extra else ''}"
             try:
                 response = self._post_create(
                     encoding, prompt, field_spec, size, duration, negative_prompt, seed, form_extra,
@@ -1125,12 +1233,23 @@ class CustomVideoClient:
                 )
             except (httpx.HTTPError, OSError) as exc:
                 outcome = classify_submit_exception(exc)
+                reason = redact_submission_text(f"{type(exc).__name__}: {exc}", 200)
+                attempts.append({"variant": variant, "reason": reason})
                 if outcome == SUBMIT_UNKNOWN:
-                    raise VideoSubmissionUnknown(
+                    logger.warning(
+                        "Custom video create attempt %d/%d failed variant=%s outcome=unknown reason=%s",
+                        index, total, variant, reason,
+                    )
+                    raise VideoSubmissionUnknown(_with_attempts(
                         f"自定义视频模型 {self._model} 提交结果未知（{type(exc).__name__}），"
-                        "禁止自动换创建形态重发"
-                    ) from exc
-                last_error = str(exc)
+                        "禁止自动换创建形态重发",
+                        attempts,
+                    )) from exc
+                logger.warning(
+                    "Custom video create attempt %d/%d failed variant=%s outcome=retryable reason=%s",
+                    index, total, variant, reason,
+                )
+                last_error = reason
                 last_exc = exc
                 continue
 
@@ -1138,46 +1257,72 @@ class CustomVideoClient:
                 try:
                     job = response.json()
                 except ValueError as exc:
-                    raise VideoSubmissionUnknown(
-                        f"自定义视频接口返回非 JSON 内容，提交结果未知: {response.text[:200]}"
-                    ) from exc
+                    body = redact_submission_text(response.text, 200)
+                    attempts.append({
+                        "variant": variant,
+                        "reason": f"HTTP {response.status_code} 非 JSON: {body}",
+                    })
+                    logger.warning(
+                        "Custom video create attempt %d/%d variant=%s status=%s outcome=unknown reason=non-json",
+                        index, total, variant, response.status_code,
+                    )
+                    raise VideoSubmissionUnknown(_with_attempts(
+                        f"自定义视频接口返回非 JSON 内容，提交结果未知: {body}", attempts
+                    )) from exc
                 if not isinstance(job, dict) or not any(
                     job.get(key) for key in ("id", "video_id", "task_id", "job_id")
                 ):
-                    raise VideoSubmissionUnknown(
-                        f"自定义视频接口成功响应缺少任务 id，提交结果未知: {str(job)[:200]}"
+                    summary = redact_submission_text(str(job), 200)
+                    attempts.append({
+                        "variant": variant,
+                        "reason": f"HTTP {response.status_code} 缺少任务 id: {summary}",
+                    })
+                    logger.warning(
+                        "Custom video create attempt %d/%d variant=%s status=%s outcome=unknown reason=missing-job-id",
+                        index, total, variant, response.status_code,
                     )
+                    raise VideoSubmissionUnknown(_with_attempts(
+                        f"自定义视频接口成功响应缺少任务 id，提交结果未知: {summary}", attempts
+                    ))
                 return job
 
             last_status = int(response.status_code)
-            last_error = f"HTTP {response.status_code}: {response.text[:200]}"
-            logger.warning(
-                "Custom video create via %s%s failed (%s), trying fallback",
-                encoding,
-                "+params" if form_extra else "",
-                response.status_code,
-            )
+            body = redact_submission_text(response.text, 200)
+            last_error = f"HTTP {response.status_code}: {body}"
+            attempts.append({"variant": variant, "reason": last_error})
             if response.status_code >= 500:
-                raise VideoSubmissionUnknown(
+                logger.warning(
+                    "Custom video create attempt %d/%d failed variant=%s status=%s outcome=unknown response=%s",
+                    index, total, variant, response.status_code, body,
+                )
+                raise VideoSubmissionUnknown(_with_attempts(
                     f"自定义视频模型 {self._model} 创建任务返回 {response.status_code}，"
-                    "无法判断是否已受理"
-                )
+                    f"无法判断是否已受理：{body}",
+                    attempts,
+                ))
             if response.status_code not in RETRYABLE_STATUS_CODES:
-                raise VideoSubmissionRejected(
-                    f"自定义视频模型 {self._model} 创建任务被拒绝（HTTP {response.status_code}）: "
-                    f"{response.text[:200]}",
-                    status_code=response.status_code,
+                logger.warning(
+                    "Custom video create attempt %d/%d failed variant=%s status=%s outcome=rejected response=%s",
+                    index, total, variant, response.status_code, body,
                 )
-        if 400 <= last_status < 500:
-            raise VideoSubmissionRejected(
-                f"自定义视频模型 {self._model} 创建任务被拒绝（HTTP {last_status}）: {last_error}",
-                status_code=last_status,
+                raise VideoSubmissionRejected(_with_attempts(
+                    f"自定义视频模型 {self._model} 创建任务被拒绝（HTTP {response.status_code}）: {body}",
+                    attempts,
+                ), status_code=response.status_code)
+            logger.warning(
+                "Custom video create attempt %d/%d failed variant=%s status=%s, trying fallback",
+                index, total, variant, response.status_code,
             )
-        raise RuntimeError(
-            f"自定义视频模型 {self._model} 创建任务失败（目标 {self._base_url}/videos）: {last_error}"
-            f"{connection_hint(last_exc or Exception(last_error), self._base_url)}"
-            f"{self._reference_hint(last_error)}"
-        )
+        if 400 <= last_status < 500:
+            raise VideoSubmissionRejected(_with_attempts(
+                f"自定义视频模型 {self._model} 创建任务被拒绝（HTTP {last_status}）: {last_error}",
+                attempts,
+            ), status_code=last_status)
+        raise RuntimeError(_with_attempts(
+            f"自定义视频模型 {self._model} 创建任务失败（目标 {self._base_url}/videos）: {last_error}",
+            attempts,
+        ) + f"{connection_hint(last_exc or Exception(last_error), self._base_url)}"
+          + self._reference_hint(last_error))
 
     def _post_create(
         self,

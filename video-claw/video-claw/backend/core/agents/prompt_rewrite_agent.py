@@ -38,6 +38,7 @@ from core.h3_modes import authority_facts as _shared_authority_facts
 from core.h3_modes import collect_segments as _shared_collect_segments
 from core.h3_modes import fingerprint_parts as _shared_fingerprint_parts
 from core.h3_modes import next_in_order as _shared_next_in_order
+from core.h3_modes import resolve_duration_contract as _shared_resolve_duration_contract
 from core.h3_modes import resolve_grounding_model, resolve_h3_mode, resolve_style_key
 from core.h3_modes import setting_description as _shared_setting_description
 from core.h3_modes import setting_entry as _shared_setting_entry
@@ -624,37 +625,7 @@ class PromptRewriteAgent(AgentInterface):
     @staticmethod
     def _duration_contract(input_data: Dict, session_meta: Dict, mode: str) -> Any:
         """auto 改写与视频阶段共用池契约；manual/无运行时保持模型能力链。"""
-        dispatch_mode = str(
-            input_data.get("video_dispatch_mode")
-            or session_meta.get("video_dispatch_mode")
-            or ""
-        ).strip().lower()
-        if dispatch_mode != "auto":
-            return None
-        from core.video_dispatch_runtime import get_dispatch_runtime
-
-        runtime = get_dispatch_runtime()
-        if runtime is None:
-            return None
-        profile = input_data.get("video_profile_id") or session_meta.get("video_profile_id")
-        try:
-            resolution = runtime.service.resolve_execution_pool(
-                mode=mode,
-                explicit_profile_id=str(profile) if profile else None,
-                parameters={
-                    "duration": input_data.get("video_duration")
-                    or session_meta.get("video_duration"),
-                    "ratio": input_data.get("video_ratio")
-                    or session_meta.get("video_ratio"),
-                    "resolution": input_data.get("video_resolution")
-                    or session_meta.get("video_resolution"),
-                },
-            )
-        except Exception:  # noqa: BLE001 - 改写阶段缺池不改变既有失败语义
-            return None
-        if resolution.error:
-            return None
-        return resolution.contract.contract
+        return _shared_resolve_duration_contract(input_data, session_meta, mode)
 
     @staticmethod
     def _duration_model(input_data: Dict, session_meta: Dict, mode: str) -> tuple[str, Any]:

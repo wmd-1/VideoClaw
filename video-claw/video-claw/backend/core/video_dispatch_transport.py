@@ -136,14 +136,14 @@ class CustomVideoTransport(DispatchTransport):
                     SUBMIT_REJECTED,
                     detail={
                         "error_type": type(exc).__name__,
-                        "error": str(exc)[:300],
+                        "error": str(exc)[:1500],
                         "status_code": getattr(exc, "status_code", 0),
                     },
                 )
             if VideoSubmissionUnknown and isinstance(exc, VideoSubmissionUnknown):
                 return SubmitOutcome(
                     SUBMIT_UNKNOWN,
-                    detail={"error_type": type(exc).__name__, "error": str(exc)[:300]},
+                    detail={"error_type": type(exc).__name__, "error": str(exc)[:1500]},
                 )
             if isinstance(exc, httpx.HTTPStatusError):
                 status = classify_submit_response(exc.response.status_code, None)
@@ -151,7 +151,7 @@ class CustomVideoTransport(DispatchTransport):
                 status = classify_submit_exception(exc)
             return SubmitOutcome(
                 status,
-                detail={"error_type": type(exc).__name__, "error": str(exc)[:300]},
+                detail={"error_type": type(exc).__name__, "error": str(exc)[:1500]},
             )
         finally:
             _close(client)

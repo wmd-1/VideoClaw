@@ -61,6 +61,57 @@ def test_patch_stamp_failure_reports_manual_unknown():
     }
 
 
+def test_auto_patch_stamps_fingerprint_with_pool_contract(monkeypatch):
+    from types import SimpleNamespace as NS
+    import core.video_dispatch_runtime as dispatch_runtime
+
+    class Service:
+        def resolve_execution_pool(self, **kwargs):
+            return NS(error="", contract=NS(contract={"duration": {"min": 4, "max": 6}}))
+
+    monkeypatch.setattr(
+        dispatch_runtime, "get_dispatch_runtime", lambda: NS(service=Service())
+    )
+    meta = {
+        "video_dispatch_mode": "auto",
+        "video_generation_mode": "first_frame",
+    }
+    state = SimpleNamespace(artifacts=ARTIFACTS, meta=meta)
+    merged = {"id": "seg_01_01", "manual_prompt": "人工正文"}
+    WorkflowEngine._stamp_manual_prompt(state, merged, "seg_01_01")
+
+    contract = {"duration": {"min": 4, "max": 6}}
+    h3_segments = collect_segments(STORYBOARD, model="", contract=contract)
+    scene_map = {"seg_01_01": ARTIFACTS["reference_generation"]["scenes"][0]}
+    _mode, fingerprint, dimensions = current_fingerprint(
+        "seg_01_01", "first_frame", h3_segments, scene_map, ARTIFACTS,
+        style=resolve_style_key({}, meta), grounding_model=resolve_grounding_model({}, meta),
+    )
+    assert merged["manual_prompt_fingerprint"] == fingerprint
+    assert merged["manual_prompt_dimensions"] == dimensions
+    assert merged["prompt_source"]["source"] == "manual"
+    assert merged["prompt_source"]["freshness"] == "fresh"
+
+
+def test_auto_patch_without_pool_contract_reports_manual_unknown(monkeypatch):
+    import core.video_dispatch_runtime as dispatch_runtime
+
+    monkeypatch.setattr(dispatch_runtime, "get_dispatch_runtime", lambda: None)
+    state = SimpleNamespace(
+        artifacts=ARTIFACTS,
+        meta={"video_dispatch_mode": "auto", "video_generation_mode": "first_frame"},
+    )
+    merged = {"id": "seg_01_01", "manual_prompt": "人工正文"}
+    WorkflowEngine._stamp_manual_prompt(state, merged, "seg_01_01")
+    assert merged["manual_prompt"] == "人工正文"
+    assert "manual_prompt_fingerprint" not in merged
+    assert merged["prompt_source"] == {
+        "source": "manual",
+        "freshness": "unknown",
+        "stale_reasons": ["fingerprint_missing"],
+    }
+
+
 def test_clear_failure_drops_prompt_source():
     state = SimpleNamespace(artifacts=ARTIFACTS, meta={})  # 缺视频模型配置
     merged = {"id": "seg_01_01", "manual_prompt": "",

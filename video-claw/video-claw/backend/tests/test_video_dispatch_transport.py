@@ -118,6 +118,49 @@ def test_4xx_after_create_variants_is_rejected(tmp_path):
         client._client.close()
 
 
+def test_500_submission_unknown_keeps_response_body(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"detail": "reference fetch failed: bad uri"})
+
+    client = _client(handler)
+    try:
+        with pytest.raises(VideoSubmissionUnknown) as exc:
+            client.generate_video(
+                prompt="demo",
+                image_path=None,
+                save_path=str(tmp_path / "out.mp4"),
+                duration=4,
+                resolution="768P",
+            )
+        assert "reference fetch failed: bad uri" in str(exc.value)
+    finally:
+        client._client.close()
+
+
+def test_sync_5xx_keeps_response_body(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/videos/sync"):
+            return httpx.Response(502, text="bad gateway upstream")
+        return httpx.Response(200, json={"id": "async-job"})
+
+    client = CustomVideoClient(
+        _meta(api_mode="sync"), poll_interval=0.001, poll_timeout=1, timeout=1
+    )
+    client._client = httpx.Client(base_url="http://mock/v1/", transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(VideoSubmissionUnknown) as exc:
+            client.generate_video(
+                prompt="demo",
+                image_path=None,
+                save_path=str(tmp_path / "x.mp4"),
+                duration=4,
+                resolution="768P",
+            )
+        assert "bad gateway upstream" in str(exc.value)
+    finally:
+        client._client.close()
+
+
 def test_explicit_sync_is_the_only_path_that_calls_sync_endpoint(tmp_path):
     calls = []
 
@@ -637,5 +680,131 @@ def test_managed_client_rejects_mismatched_grant(tmp_path):
                 dispatch_grant=grant,
                 dispatch_job_id="job-1",
             )
+    finally:
+        client._client.close()
+
+
+def test_retryable_4xx_attempts_keep_all_failure_reasons(tmp_path):
+    bodies = iter(["reject-a", "reject-b", "reject-c"])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, text=next(bodies, "reject-more"))
+
+    client = _client(handler)
+    try:
+        with pytest.raises(VideoSubmissionRejected) as exc:
+            client.generate_video(
+                prompt="demo",
+                image_path=None,
+                save_path=str(tmp_path / "out.mp4"),
+                duration=4,
+                resolution="768P",
+            )
+        message = str(exc.value)
+        assert "reject-a" in message
+        assert "reject-b" in message
+        assert "reject-c" in message
+    finally:
+        client._client.close()
+
+
+def test_unknown_exception_keeps_exception_detail(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("upstream read timeout 30s", request=request)
+
+    client = _client(handler)
+    try:
+        with pytest.raises(VideoSubmissionUnknown) as exc:
+            client.generate_video(
+                prompt="demo",
+                image_path=None,
+                save_path=str(tmp_path / "out.mp4"),
+                duration=4,
+                resolution="768P",
+            )
+        message = str(exc.value)
+        assert "ReadTimeout" in message
+        assert "upstream read timeout 30s" in message
+    finally:
+        client._client.close()
+
+
+def test_submission_failure_keeps_reason_but_masks_secrets(tmp_path):
+    body = (
+        "upstream 403: failed fetch "
+        "https://user:pass@minio.local/bucket/a.png?X-Amz-Signature=sekret&X-Amz-Credential=cred#frag "
+        "token=abc123"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, text=body)
+
+    client = _client(handler)
+    try:
+        with pytest.raises(VideoSubmissionRejected) as exc:
+            client.generate_video(
+                prompt="demo",
+                image_path=None,
+                save_path=str(tmp_path / "out.mp4"),
+                duration=4,
+                resolution="768P",
+            )
+        message = str(exc.value)
+        assert "upstream 403: failed fetch" in message
+        assert "https://***@minio.local/bucket/a.png?..." in message
+        assert "user:pass" not in message
+        assert "sekret" not in message
+        assert "frag" not in message
+        assert "abc123" not in message
+    finally:
+        client._client.close()
+
+
+def test_sync_fallback_preserves_sync_reason_when_async_fails(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/videos/sync"):
+            return httpx.Response(404, text="sync endpoint missing")
+        return httpx.Response(500, text="async upstream exploded")
+
+    client = CustomVideoClient(
+        _meta(api_mode="sync"), poll_interval=0.001, poll_timeout=1, timeout=1
+    )
+    client._client = httpx.Client(base_url="http://mock/v1/", transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(VideoSubmissionUnknown) as exc:
+            client.generate_video(
+                prompt="demo",
+                image_path=None,
+                save_path=str(tmp_path / "out.mp4"),
+                duration=4,
+                resolution="768P",
+            )
+        message = str(exc.value)
+        assert "sync endpoint missing" in message
+        assert "async upstream exploded" in message
+    finally:
+        client._client.close()
+
+
+def test_sync_4xx_keeps_response_body(tmp_path):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/videos/sync"):
+            return httpx.Response(403, text="sync forbidden detail")
+        return httpx.Response(200, json={"id": "async-job"})
+
+    client = CustomVideoClient(
+        _meta(api_mode="sync"), poll_interval=0.001, poll_timeout=1, timeout=1
+    )
+    client._client = httpx.Client(base_url="http://mock/v1/", transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(VideoSubmissionRejected) as exc:
+            client.generate_video(
+                prompt="demo",
+                image_path=None,
+                save_path=str(tmp_path / "out.mp4"),
+                duration=4,
+                resolution="768P",
+            )
+        assert "sync forbidden detail" in str(exc.value)
     finally:
         client._client.close()

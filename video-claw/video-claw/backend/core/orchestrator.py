@@ -4329,6 +4329,7 @@ class WorkflowEngine:
         from core.h3_modes import (
             collect_segments,
             current_fingerprint,
+            resolve_duration_contract,
             resolve_grounding_model,
             resolve_style_key,
         )
@@ -4338,11 +4339,22 @@ class WorkflowEngine:
         meta = getattr(state, "meta", None)
         artifacts = artifacts if isinstance(artifacts, dict) else {}
         meta = meta if isinstance(meta, dict) else {}
+        dispatch_mode = str(meta.get("video_dispatch_mode") or "").strip().lower()
+        contract = None
         try:
-            mode_key, video_model = VideoDirectorAgent._select_video_model({}, meta)
+            if dispatch_mode == "auto":
+                # auto 会话没有具体 video_model：与 H3/视频阶段共用池契约口径
+                mode_key = str(meta.get("video_generation_mode") or "first_frame")
+                contract = resolve_duration_contract({}, meta, mode_key)
+                if contract is None:
+                    raise ValueError("auto 会话无法解析视频资源池契约，无法计算指纹")
+                video_model = ""
+            else:
+                mode_key, video_model = VideoDirectorAgent._select_video_model({}, meta)
             h3_segments = collect_segments(
                 artifacts.get("storyboard", {}), model=video_model,
                 session_override=meta.get("video_duration"),
+                contract=contract,
             )
             scene_map = {
                 item.get("id"): item

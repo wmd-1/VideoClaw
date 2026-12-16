@@ -164,3 +164,54 @@ def test_clip_reports_specific_reason_from_resolved_dimensions():
     clip = artifacts["video_generation"]["clips"][0]
     assert clip["needs_regeneration"] is True
     assert clip["regeneration_reasons"] == ["duration_changed"]
+
+
+def test_auto_dispatch_without_video_model_uses_pool_contract(monkeypatch):
+    """auto 会话按设计不落 video_model：应按池契约计算指纹，不再跳过标注。"""
+    from types import SimpleNamespace
+    import core.video_dispatch_runtime as dispatch_runtime
+
+    class Service:
+        def resolve_execution_pool(self, **kwargs):
+            assert kwargs["mode"] == "first_frame"
+            return SimpleNamespace(
+                error="",
+                contract=SimpleNamespace(contract={"duration": {"min": 4, "max": 6}}),
+            )
+
+    monkeypatch.setattr(
+        dispatch_runtime, "get_dispatch_runtime", lambda: SimpleNamespace(service=Service())
+    )
+    auto_meta = {
+        "video_dispatch_mode": "auto",
+        "video_generation_mode": "first_frame",
+        "style": "realistic",
+    }
+    contract = {"duration": {"min": 4, "max": 6}}
+    segments = collect_segments(STORYBOARD, model="", contract=contract)
+    assert segments[0]["duration"] == 6
+    scene_map = {item["id"]: item for item in ARTIFACTS["reference_generation"]["scenes"]}
+    _mode, fingerprint, dimensions = current_fingerprint(
+        "seg_01_01", "first_frame", segments, scene_map, ARTIFACTS,
+        style="realistic", grounding_model=resolve_grounding_model({}, auto_meta),
+    )
+    artifacts = _artifacts(items=[_h3(fingerprint, dimensions)])
+    annotate_regeneration(artifacts, auto_meta)
+    item = artifacts["prompt_rewrite"]["items"][0]
+    assert item["needs_regeneration"] is False
+    assert item["regeneration_reasons"] == []
+
+
+def test_auto_dispatch_without_pool_contract_skips_annotation(monkeypatch):
+    import core.video_dispatch_runtime as dispatch_runtime
+
+    monkeypatch.setattr(dispatch_runtime, "get_dispatch_runtime", lambda: None)
+    auto_meta = {
+        "video_dispatch_mode": "auto",
+        "video_generation_mode": "first_frame",
+        "style": "realistic",
+    }
+    artifacts = _artifacts(items=[_h3("", {})])
+    annotate_regeneration(artifacts, auto_meta)
+    # 池契约不可用时不退回默认区间计算，避免误标；直接跳过派生
+    assert "needs_regeneration" not in artifacts["prompt_rewrite"]["items"][0]

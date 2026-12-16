@@ -56,6 +56,43 @@ def resolve_style_key(input_data: Optional[Dict[str, Any]],
     return str(data.get("style") or meta.get("style") or "").strip()
 
 
+def resolve_duration_contract(input_data: Optional[Dict[str, Any]],
+                              session_meta: Optional[Dict[str, Any]],
+                              mode: str) -> Any:
+    """auto 调度的时长契约：H3 改写、人工正文与快照指纹共用同一池解析。
+
+    非 auto 模式或运行时/资源池不可用时返回 None（调用方沿用模型能力链或 H3 默认区间）。
+    """
+    data = input_data if isinstance(input_data, dict) else {}
+    meta = session_meta if isinstance(session_meta, dict) else {}
+    dispatch_mode = str(
+        data.get("video_dispatch_mode") or meta.get("video_dispatch_mode") or ""
+    ).strip().lower()
+    if dispatch_mode != "auto":
+        return None
+    from core.video_dispatch_runtime import get_dispatch_runtime
+
+    runtime = get_dispatch_runtime()
+    if runtime is None:
+        return None
+    profile = data.get("video_profile_id") or meta.get("video_profile_id")
+    try:
+        resolution = runtime.service.resolve_execution_pool(
+            mode=mode,
+            explicit_profile_id=str(profile) if profile else None,
+            parameters={
+                "duration": data.get("video_duration") or meta.get("video_duration"),
+                "ratio": data.get("video_ratio") or meta.get("video_ratio"),
+                "resolution": data.get("video_resolution") or meta.get("video_resolution"),
+            },
+        )
+    except Exception:  # noqa: BLE001 - 改写阶段缺池不改变既有失败语义
+        return None
+    if resolution.error:
+        return None
+    return resolution.contract.contract
+
+
 def _positive_duration(value: Any) -> float:
     """镜头时长归一：非数值/非正数一律归 0（0 表示不可用，不参与切点推算）。"""
     try:
@@ -273,6 +310,7 @@ __all__ = [
     "fingerprint_parts",
     "media_references",
     "next_in_order",
+    "resolve_duration_contract",
     "resolve_grounding_model",
     "resolve_h3_mode",
     "resolve_style_key",
