@@ -966,6 +966,29 @@ class VideoDispatchRepo:
                 )
                 return {str(row["item_id"]) for row in cur.fetchall()}
 
+    def running_overlay_item_ids(self, *, owner: str, source_id: str) -> set[str]:
+        """展示层在途投影：只包含真正排队/运行、未请求取消且未隔离的片段。
+
+        inflight_item_ids 用于防重复提交，隔离/取消中的作业仍需挡住重复入队；
+        但展示层不能把已隔离或已请求取消的作业一直标成 running：隔离作业不会自动
+        终态，overlay 会把片段永久投影为“生成中”，导致用户点击停止后界面回弹。
+        """
+        with transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT DISTINCT j.item_id FROM video_dispatch_jobs j "
+                    "WHERE j.owner = %s AND j.source_id = %s "
+                    "AND j.state NOT IN ('succeeded', 'failed', 'cancelled') "
+                    "AND j.cancel_requested IS NOT TRUE "
+                    "AND NOT EXISTS ("
+                    "  SELECT 1 FROM video_dispatch_attempts a "
+                    "  JOIN video_resource_slots s ON s.active_attempt_id = a.attempt_id "
+                    "  WHERE a.job_id = j.job_id AND s.quarantine_reason IS NOT NULL"
+                    ")",
+                    (str(owner), str(source_id)),
+                )
+                return {str(row["item_id"]) for row in cur.fetchall() if row["item_id"]}
+
     def get_job_by_request(self, owner: str, request_key: str, item_id: str) -> Optional[Dict[str, Any]]:
         with transaction() as conn:
             with conn.cursor() as cur:

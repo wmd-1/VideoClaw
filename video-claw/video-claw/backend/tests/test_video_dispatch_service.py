@@ -1426,6 +1426,50 @@ def test_cancelled_attempt_without_probe_quarantines_without_polling():
     assert service._repo.count_inflight() == 1
 
 
+def test_cancel_resets_quarantine_backoff_and_wakes_drain_check():
+    data = _pool_data(
+        instances=[_instance("i1", "gpu-1")],
+        profiles=[_profile("p1", ["i1"])],
+    )
+    probe = FakeDrainProbe(state="idle")
+    service = _service(data, probe_service=probe)
+    _qualify(service._repo, data)
+    result = _enqueue(service, items=1, batch_id="cancel-quarantine", snapshot=_snapshot(["i1"]))
+    job_id = result.jobs[0]["job_id"]
+    remote = FakeRemote()
+    remote.cancel_confirmed = False
+    assert service.dispatch_once(remote.factory).posts == 1
+    attempt = service._repo.latest_attempt(job_id)
+    attempt_id = str(attempt["attempt_id"])
+    assert service._repo.quarantine_slot(resource_key="gpu-1", reason="heartbeat_stale")
+    service._quarantine_next_poll[attempt_id] = NOW + 300
+    service._quarantine_poll_delay[attempt_id] = 300
+
+    # 退避未清除前，核对跳过该隔离尝试
+    service.reconcile_once(remote.factory)
+    assert probe.calls == []
+    assert service._repo.count_inflight() == 1
+
+    woken: List[bool] = []
+    service.set_waker(lambda: woken.append(True))
+    job = service.cancel_job(job_id, transport_factory=remote.factory)
+    assert job["state"] == "reconciling"
+    assert attempt_id not in service._quarantine_next_poll
+    assert woken == [True]
+    assert probe.calls == []
+
+    # 停止后立即核对即可凭 idle+complete 新观测释放，作业 cancelled
+    report = service.reconcile_once(remote.factory)
+    assert len(probe.calls) == 1
+    assert service._repo.count_inflight() == 0
+    assert service._repo.get_job(job_id)["state"] == "cancelled"
+    assert service._repo.latest_attempt(job_id)["submission_state"] == "terminal"
+    assert any(
+        event["kind"] == "cancelled" and event.get("reason") == "metrics_idle"
+        for event in report.events
+    )
+
+
 def test_cancel_drain_requires_fresh_complete_idle_and_records_waiting():
     class SequenceProbe:
         def __init__(self, observations) -> None:

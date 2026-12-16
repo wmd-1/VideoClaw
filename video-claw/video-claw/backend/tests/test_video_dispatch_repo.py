@@ -94,6 +94,29 @@ def test_inflight_item_ids_skips_terminal_and_other_owners(owner: str):
     assert repo.inflight_item_ids(owner=owner, source_id="session-1") == {"item-2"}
 
 
+def test_running_overlay_item_ids_excludes_cancelled_and_quarantined(owner: str):
+    repo = VideoDispatchRepo()
+    raw_jobs = [_job(f"req-{i}", f"item-{i}") for i in (1, 2, 3)]
+    for job in raw_jobs:
+        job["source_id"] = "session-overlay"
+    result = repo.enqueue_batch(owner=owner, batch_id="batch-overlay", jobs=raw_jobs)
+    by_item = {row["item_id"]: row for row in result.jobs}
+
+    repo.mark_job_cancel_requested(str(by_item["item-2"]["job_id"]))
+    repo.reserve(
+        job_id=str(by_item["item-3"]["job_id"]),
+        resource_key="overlay-gpu",
+        instance_id="i1",
+    )
+    assert repo.quarantine_slot(resource_key="overlay-gpu", reason="heartbeat_stale")
+
+    # 防重复提交仍把隔离/取消中的作业算在途，展示层 overlay 不投影为 running
+    assert repo.inflight_item_ids(owner=owner, source_id="session-overlay") == {
+        "item-1", "item-2", "item-3",
+    }
+    assert repo.running_overlay_item_ids(owner=owner, source_id="session-overlay") == {"item-1"}
+
+
 def test_same_key_different_input_conflicts(owner: str):
     repo = VideoDispatchRepo()
     repo.enqueue_batch(owner=owner, batch_id="batch-1", jobs=[_job("req-1", "item-1")])

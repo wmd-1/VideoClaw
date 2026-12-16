@@ -440,7 +440,7 @@ def test_video_inflight_overlay_marks_clip_running(monkeypatch):
     from api.routers import workflow as workflow_router
 
     class _Service:
-        def inflight_item_ids(self, *, owner, source_id):
+        def running_overlay_item_ids(self, *, owner, source_id):
             assert owner == owner_key("owner-auto")
             assert source_id == "sid-overlay"
             return {"seg-0"}

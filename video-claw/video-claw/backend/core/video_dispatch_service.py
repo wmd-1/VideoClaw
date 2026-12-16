@@ -396,6 +396,18 @@ class DispatchService:
             except Exception:  # noqa: BLE001 - 唤醒失败不能阻断业务
                 logger.warning("dispatch wake failed", exc_info=True)
 
+    def _reset_quarantine_backoff(self, attempt_id: str) -> None:
+        """取消/停止到达时清除隔离轮询退避，让下一次核对立即尝试排空证明。
+
+        只清退避节奏，不改隔离判定门槛（仍需取消后的新 idle+complete 探针证据）。
+        """
+        key = str(attempt_id or "")
+        if not key:
+            return
+        self._quarantine_next_poll.pop(key, None)
+        self._quarantine_poll_delay.pop(key, None)
+        self._cancel_drain_reported.pop(key, None)
+
     # ── 入队 ──
 
     @property
@@ -424,6 +436,13 @@ class DispatchService:
         """该 owner+来源下仍在途的片段 id；阶段级补生成据此跳过重复项。"""
         try:
             return self._repo.inflight_item_ids(owner=owner, source_id=source_id)
+        except DB_ERRORS as exc:
+            raise DispatchUnavailable(f"调度账本不可用：{exc}") from exc
+
+    def running_overlay_item_ids(self, *, owner: str, source_id: str) -> set[str]:
+        """展示层运行中片段 id：排除已请求取消与已隔离（待人工核对）的作业。"""
+        try:
+            return self._repo.running_overlay_item_ids(owner=owner, source_id=source_id)
         except DB_ERRORS as exc:
             raise DispatchUnavailable(f"调度账本不可用：{exc}") from exc
 
@@ -2919,6 +2938,11 @@ class DispatchService:
                 job_id, attempt.get("attempt_id"), attempt.get("submission_state"),
                 attempt.get("remote_job_id") or "",
             )
+            attempt_id = str(attempt["attempt_id"])
+            # 停止时立即尝试一次排空核对：清除隔离退避并唤醒调度循环；
+            # 证明不了 idle+complete 时仍保持隔离，不绕过安全门槛。
+            self._reset_quarantine_backoff(attempt_id)
+            self._wake()
             state = str(attempt.get("submission_state") or "")
             if job["state"] == "downloading" and attempt.get("postprocess_state") in ("download_pending", "publish_pending"):
                 self._safe_state(job_id, "cancelled", expected=("downloading",))

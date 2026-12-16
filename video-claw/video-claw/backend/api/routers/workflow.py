@@ -65,12 +65,14 @@ def _apply_video_inflight_overlay(artifact, owner_login: str, session_id: str):
     """把 dispatch 在途片段投影成 running，避免无版本时被显示成 failed/可重试。
 
     只改读取结果，不写会话状态；作业结束后 overlay 自然消失，不会留下永久 running。
+    已请求取消或已隔离（待人工核对）的作业不投影为 running：停止会话不能被隔离槽
+    拖回“生成中”，隔离槽仍由调度账本保留等待管理员释放。
     """
     runtime = get_dispatch_runtime()
     if runtime is None or not isinstance(artifact, dict) or not owner_login:
         return artifact
     try:
-        inflight = runtime.service.inflight_item_ids(
+        inflight = runtime.service.running_overlay_item_ids(
             owner=owner_key(owner_login), source_id=session_id
         )
     except Exception:  # noqa: BLE001 - 状态读取失败不得影响项目状态接口
