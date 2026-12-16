@@ -262,7 +262,32 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
     target_source?: string;
     estimate_seconds?: number;
     minimum_seconds?: number;
+    episode_count?: number;
+    per_episode?: Array<{
+      episode_number?: number;
+      estimate_seconds?: number;
+      minimum_seconds?: number;
+      target_seconds?: number | null;
+      status?: string;
+    }>;
   } | null;
+  const perEpisodeDuration = Array.isArray(durationCheck?.per_episode)
+    ? durationCheck.per_episode
+    : [];
+  const multiEpisodeDuration = perEpisodeDuration.length > 1;
+  const formatEpisodeSeconds = (values: number[]): string => {
+    const valid = values.filter(value => Number.isFinite(value));
+    if (!valid.length) return '-';
+    const min = Math.min(...valid);
+    const max = Math.max(...valid);
+    return min === max ? String(min) : `${min}–${max}`;
+  };
+  const episodeEstimateDisplay = multiEpisodeDuration
+    ? formatEpisodeSeconds(perEpisodeDuration.map(item => Number(item.estimate_seconds ?? NaN)))
+    : String(durationCheck?.estimate_seconds ?? '-');
+  const episodeMinimumDisplay = multiEpisodeDuration
+    ? formatEpisodeSeconds(perEpisodeDuration.map(item => Number(item.minimum_seconds ?? NaN)))
+    : String(durationCheck?.minimum_seconds ?? '-');
   const durationTone = DURATION_TONE[
     durationCheck?.status === 'over' ? 'over' : durationCheck?.status === 'under' ? 'under' : 'ok'
   ];
@@ -795,8 +820,11 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
                         ? '（默认）'
                         : ''}
               </span>
-              <span>每集估算 {durationCheck.estimate_seconds ?? '-'}s</span>
-              <span>每集最低可达 {durationCheck.minimum_seconds ?? '-'}s</span>
+              <span>每集估算 {episodeEstimateDisplay}s</span>
+              <span>每集最低可达 {episodeMinimumDisplay}s</span>
+              {multiEpisodeDuration && (
+                <span>共 {perEpisodeDuration.length} 集 · 总估算 {durationCheck.estimate_seconds ?? '-'}s</span>
+              )}
               <span className="font-bold">
                 {durationCheck.status === 'over' ? '超出每集目标' : durationCheck.status === 'under' ? '低于每集目标' : '接近每集目标'}
               </span>
@@ -829,13 +857,19 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
                     setTargetDraft('');
                     setTargetOverride(value);
                     onArtifactMutated?.();
-                    const estimate = Number(durationCheck.estimate_seconds ?? 0);
-                    if (estimate > value * 1.2) {
+                    const estimateValues = multiEpisodeDuration
+                      ? perEpisodeDuration
+                          .map(item => Number(item.estimate_seconds ?? 0))
+                          .filter(value => Number.isFinite(value) && value > 0)
+                      : [Number(durationCheck.estimate_seconds ?? 0)].filter(value => value > 0);
+                    const maxEstimate = estimateValues.length ? Math.max(...estimateValues) : 0;
+                    const minEstimate = estimateValues.length ? Math.min(...estimateValues) : 0;
+                    if (maxEstimate > value * 1.2) {
                       policyStartedRef.current = false;
                       setPolicyRunning(true);
                       setPolicyNotice('目标已更新：正在按新目标压缩剧本…');
                       onIntervene({ action: 'adjust_duration', policy: 'compress' });
-                    } else if (estimate > 0 && estimate < value * 0.8) {
+                    } else if (minEstimate > 0 && minEstimate < value * 0.8) {
                       policyStartedRef.current = false;
                       setPolicyRunning(true);
                       setPolicyNotice('目标已更新：正在补足剧本到新目标…');

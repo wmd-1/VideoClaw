@@ -197,3 +197,64 @@ def test_per_episode_duration_labels(monkeypatch):
     per_episode = artifact["meta"].get("target_duration_by_episode") or {}
     assert per_episode.get("1", {}).get("seconds") == 20
     assert per_episode.get("2", {}).get("seconds") == 45
+
+
+def test_multi_episode_duration_check_uses_per_episode_values(monkeypatch):
+    from core import script_estimate
+
+    def fake_annotate(script_text, *args, **kwargs):
+        units = [
+            {"duration": 10, "is_dialogue": False, "text": script_text, "scene_key": 1},
+            {"duration": 10, "is_dialogue": False, "text": script_text, "scene_key": 1},
+        ]
+        return "", units
+
+    monkeypatch.setattr(StoryboardAgent, "_annotate_episode_script", staticmethod(fake_annotate))
+    artifact = {
+        "episodes": [
+            {"episode_number": 1, "content": "ep1"},
+            {"episode_number": 2, "content": "ep2"},
+        ],
+        "meta": {"target_duration_seconds": 30, "target_duration_source": "user"},
+    }
+    estimate = script_estimate.refresh_artifact(artifact)
+    check = artifact["meta"]["duration_check"]
+    # 每集 20s 相对目标 30s 为 under；旧口径把合计 40s 与 30s 比较会误判 over。
+    assert check["status"] == "under"
+    assert check["estimate_seconds"] == 40
+    assert check["minimum_seconds"] == 10
+    assert check["episode_count"] == 2
+    assert [ep["estimate_seconds"] for ep in check["per_episode"]] == [20, 20]
+    assert [ep["minimum_seconds"] for ep in check["per_episode"]] == [5, 5]
+    assert all(ep["target_seconds"] == 30 for ep in check["per_episode"])
+    assert all(ep["status"] == "under" for ep in check["per_episode"])
+    assert estimate["total"] == 40 and estimate["minimum"] == 10
+
+
+def test_multi_episode_duration_check_compares_per_episode_targets(monkeypatch):
+    from core import script_estimate
+
+    def fake_annotate(script_text, *args, **kwargs):
+        units = [{"duration": 20, "is_dialogue": False, "text": script_text, "scene_key": 1}]
+        return "", units
+
+    monkeypatch.setattr(StoryboardAgent, "_annotate_episode_script", staticmethod(fake_annotate))
+    artifact = {
+        "episodes": [
+            {"episode_number": 1, "content": "ep1"},
+            {"episode_number": 2, "content": "ep2"},
+        ],
+        "meta": {
+            "target_duration_seconds": 30,
+            "target_duration_source": "script_label",
+            "target_duration_by_episode": {
+                "1": {"seconds": 20},
+                "2": {"seconds": 40},
+            },
+        },
+    }
+    script_estimate.refresh_artifact(artifact)
+    check = artifact["meta"]["duration_check"]
+    assert [ep["target_seconds"] for ep in check["per_episode"]] == [20, 40]
+    assert [ep["status"] for ep in check["per_episode"]] == ["ok", "under"]
+    assert check["status"] == "under"
