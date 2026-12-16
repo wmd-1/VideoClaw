@@ -40,7 +40,7 @@ def _path_size(path: str) -> int:
 
 @router.post("/api/upload_file")
 async def upload_file(file: UploadFile = File(...), user: CurrentUser = Depends(get_current_user)):
-    allowed_exts = [".docx", ".doc", ".txt", ".md", ".pdf"]
+    allowed_exts = [".txt", ".md"]
     filename = file.filename
     ext = os.path.splitext(filename)[1].lower()
     if ext not in allowed_exts:

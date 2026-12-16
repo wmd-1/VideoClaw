@@ -361,7 +361,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const allowedExtensions = ['.doc', '.docx', '.txt', '.md', '.pdf'];
+    const allowedExtensions = ['.txt', '.md'];
     const extension = file.name.substring(file.name.lastIndexOf('.')).toLowerCase();
     
     if (!allowedExtensions.includes(extension)) {
@@ -463,7 +463,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
             />
           ) : (
             <div className="min-h-[100px] flex flex-col justify-center gap-3 text-sm text-gray-500">
-              <span>上传 Word / TXT / MD / PDF 剧本，系统将按原文保真解析为结构化剧本，并自动提取角色与场景。</span>
+              <span>上传 TXT / MD 剧本，系统将按原文保真解析为结构化剧本，并自动提取角色与场景。</span>
             </div>
           )}
 
@@ -622,7 +622,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                 type="file"
                 ref={fileInputRef}
                 onChange={handleFileUpload}
-                accept=".doc,.docx,.txt,.md,.pdf"
+                accept=".txt,.md"
                 className="hidden"
               />
               <button
@@ -642,7 +642,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                     ? 'bg-blue-50 text-blue-600 border-blue-100 hover:bg-blue-100'
                     : 'bg-white text-gray-600 hover:bg-gray-50 border-gray-200'
                 )}
-                title={uploadedFile ? `已选择: ${uploadedFile.name} (点击取消)` : (creationMode === 'upload' ? "导入剧本 (Word/TXT/MD/PDF)" : "上传文档 (Word/TXT/MD)")}
+                title={uploadedFile ? `已选择: ${uploadedFile.name} (点击取消)` : (creationMode === 'upload' ? "导入剧本 (TXT/MD)" : "上传文档 (TXT/MD)")}
               >
                 {uploading ? (
                   <Loader2 className="w-4 h-4 animate-spin" />

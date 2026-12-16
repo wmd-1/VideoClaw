@@ -812,10 +812,10 @@ export default function TopBar({
                 ? 'bg-amber-50 text-amber-700 ring-1 ring-amber-200'
                 : 'text-gray-500 hover:bg-gray-50'
             )}
-            title={autoMode ? '代理模式：自动执行全流程' : '手动模式：每阶段需确认'}
+            title={autoMode ? '自动托管：自动执行全流程' : '手动确认：每阶段需确认'}
           >
             <Zap className="w-3.5 h-3.5" />
-            <span>{autoMode ? '自动' : '手动'}</span>
+            <span>{autoMode ? '自动托管' : '手动确认'}</span>
           </button>
         )}
 

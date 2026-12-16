@@ -24,6 +24,25 @@ def headers(login: str) -> dict[str, str]:
     return {"X-User-Login-Name": login}
 
 
+def test_upload_file_only_accepts_txt_and_md(client):
+    for filename in ("a.txt", "b.md"):
+        response = client.post(
+            "/api/upload_file",
+            headers=headers("alice"),
+            files={"file": (filename, b"# script", "text/plain")},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["filename"] == filename
+    for filename in ("a.doc", "a.docx", "a.pdf"):
+        response = client.post(
+            "/api/upload_file",
+            headers=headers("alice"),
+            files={"file": (filename, b"x", "application/octet-stream")},
+        )
+        assert response.status_code == 400
+        assert ".txt" in response.json()["detail"] and ".md" in response.json()["detail"]
+
+
 def make_file_row(session_id: str, path: str, owner: str = "alice", stage: str = "script_generation") -> dict:
     public = to_public(path)
     row = {
