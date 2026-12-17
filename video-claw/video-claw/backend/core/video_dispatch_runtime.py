@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from typing import Any, Callable, Mapping, Optional
 
 from core.video_dispatch import VideoDispatchScheduler
@@ -31,6 +32,7 @@ class DispatchRuntime:
         self.interval = max(0.02, float(interval))
         self._on_stop = on_stop
         self._stop = threading.Event()
+        self._next_idle_probe = 0.0
         self._thread: Optional[threading.Thread] = None
         self._postprocess_thread: Optional[threading.Thread] = None
         self.scheduler = VideoDispatchScheduler()
@@ -87,6 +89,19 @@ class DispatchRuntime:
                 logger.warning("dispatch postprocess failed", exc_info=True)
             self._stop.wait(self.interval)
 
+    def _maybe_probe_idle(self) -> None:
+        probe = getattr(self.service, "probe_idle_once", None)
+        if not callable(probe):
+            return
+        now = time.monotonic()
+        if now < self._next_idle_probe:
+            return
+        self._next_idle_probe = now + 30.0
+        try:
+            probe()
+        except Exception:  # noqa: BLE001 - 周期探测失败下一轮继续
+            logger.warning("dispatch idle probe failed", exc_info=True)
+
     def tick(self) -> None:
         try:
             self.service.dispatch_once(self.transport_factory)
@@ -103,6 +118,9 @@ class DispatchRuntime:
             # 无队列/无在途时不做池加载与 reconcile，避免空转争用 DB。
             if pending:
                 self.tick()
+            else:
+                # 无排队时按设计每 30 秒做一次空闲探针，供 profiles/前端识别外部负载。
+                self._maybe_probe_idle()
             if pending:
                 # 有心跳/在途时需要定时复核；条件唤醒只用于入队。
                 self.scheduler.wait_for_change(timeout=self.interval)

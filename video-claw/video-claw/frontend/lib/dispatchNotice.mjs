@@ -18,6 +18,10 @@ export function deriveDispatchNotice({
   const list = Array.isArray(profiles) ? profiles : [];
   if (list.some((profile) => profile && profile.dispatchable === true)) return '';
   const hasBusy = list.some((profile) => profile && profile.state === 'busy');
-  if (activeStage === 'video_generation' || hasBusy) return DISPATCH_CONGESTION_TEXT;
+  // 池本身 ready 但因探针暂不可派发时属于临时拥堵，不能误导成“暂无就绪模型”。
+  const hasReadyBlocked = list.some((profile) => profile && profile.state === 'ready');
+  if (activeStage === 'video_generation' || hasBusy || hasReadyBlocked) {
+    return DISPATCH_CONGESTION_TEXT;
+  }
   return DISPATCH_CONFIG_GUIDANCE;
 }

@@ -61,3 +61,13 @@ test('非视频阶段且没有 busy 池时才显示配置引导', () => {
     DISPATCH_CONFIG_GUIDANCE,
   );
 });
+
+test('池 ready 但因探针暂不可派发时显示拥堵而不是暂无就绪', () => {
+  assert.equal(
+    deriveDispatchNotice({
+      profiles: [{ state: 'ready', dispatchable: false, blocking_reasons: ['probe_unknown'] }],
+      activeStage: 'storyboard',
+    }),
+    DISPATCH_CONGESTION_TEXT,
+  );
+});

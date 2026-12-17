@@ -348,31 +348,23 @@ def _profile_view(
         resource_key = str(row.get("resource_key") or instance_id)
         access_mode = str(row.get("access_mode") or "exclusive").strip().lower()
         local_occupied = instance_id in active_instances
-        probe_state, probe_coverage, _age, fresh = _observation_snapshot(
-            observations.get(instance_id), now
-        )
-        reliable_busy = fresh and probe_state == "busy"
+        entry = observations.get(instance_id)
+        observed = entry is not None
+        probe_state, probe_coverage, _age, _fresh = _observation_snapshot(entry, now)
+        external_busy = observed and probe_state == "busy"
         occupied_keys[resource_key] = (
-            occupied_keys.get(resource_key, False) or local_occupied or reliable_busy
+            occupied_keys.get(resource_key, False) or local_occupied or external_busy
         )
-        if reliable_busy and "busy" not in blocking:
+        if external_busy and "busy" not in blocking:
             blocking.append("busy")
-        if local_occupied or reliable_busy:
+        if local_occupied or external_busy:
             continue
-        if access_mode == "shared":
-            # shared 必须由新鲜且覆盖完整的 idle 观测证明可派发；unknown/unreachable
-            # 或缺失/过期都不算空闲（GET 不发探测，最终派发仍会按需复查）。
-            if (
-                not fresh
-                or probe_state != "idle"
-                or probe_coverage != "complete"
-            ):
-                if probe_state == "busy" and fresh:
-                    reason = "busy"
-                else:
-                    reason = "probe_unknown"
-                if reason not in blocking:
-                    blocking.append(reason)
+        if access_mode == "shared" and observed:
+            # 已观测到 unknown/unreachable/coverage 不完整时 shared 不可派发；
+            # 尚未观测（无缓存）视为可受理，实际排队后由按需探针做两条 idle 准入。
+            if probe_state != "idle" or probe_coverage != "complete":
+                if "probe_unknown" not in blocking:
+                    blocking.append("probe_unknown")
                 continue
         dispatchable_slots += 1
 
@@ -542,10 +534,10 @@ def _node_summary(snapshot, payload: dict, repo: VideoDispatchRepo) -> tuple[dic
     external_busy_keys: set[str] = set()
     for row in instances.values():
         instance_id = str(row.get("instance_id") or "")
-        state, _coverage, _age, fresh = _observation_snapshot(
+        state, _coverage, _age, _fresh = _observation_snapshot(
             observations.get(instance_id), now
         )
-        if fresh and state == "busy":
+        if state == "busy":
             resource_key = str(row.get("resource_key") or "")
             if resource_key:
                 external_busy_keys.add(resource_key)

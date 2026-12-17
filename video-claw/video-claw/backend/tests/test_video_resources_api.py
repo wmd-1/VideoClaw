@@ -1207,6 +1207,8 @@ def test_profiles_reflect_external_busy_and_shared_probe_gate(client, monkeypatc
     current = {"state": "busy", "coverage": "complete"}
 
     def last_observation(instance_id):
+        if current["state"] is None:
+            return None
         return (
             SimpleNamespace(
                 state=current["state"],
@@ -1228,6 +1230,13 @@ def test_profiles_reflect_external_busy_and_shared_probe_gate(client, monkeypatc
     )
     owner = {"X-User-Login-Name": "owner"}
     try:
+        current["state"] = None
+        missing = client.get("/api/video/profiles", headers=owner).json()["profiles"][0]
+        assert missing["state"] == "ready"
+        assert missing["dispatchable"] is True
+        assert missing["blocking_reasons"] == []
+
+        current.update(state="busy", coverage="complete")
         busy = client.get("/api/video/profiles", headers=owner).json()["profiles"][0]
         assert busy["state"] == "busy"
         assert busy["dispatchable"] is False

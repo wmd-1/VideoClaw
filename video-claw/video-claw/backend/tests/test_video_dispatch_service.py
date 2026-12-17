@@ -745,6 +745,54 @@ def test_probe_tick_only_for_pools_with_queued_jobs():
     assert probe.calls == [["i1"]]  # 只探测有排队作业的池
 
 
+def test_idle_probe_once_probes_eligible_members_without_queue():
+    data = _pool_data(
+        instances=[_instance("i1", "gpu-1"), _instance("i2", "gpu-2")],
+        profiles=[_profile("p1", ["i1"]), _profile("p2", ["i2"])],
+    )
+
+    class FakeProbe:
+        def __init__(self) -> None:
+            self.calls: list[tuple[list[str], bool]] = []
+
+        def tick(self, instances, waiting=False):
+            self.calls.append(([item.instance_id for item in instances], bool(waiting)))
+
+    probe = FakeProbe()
+    service = _service(data, probe_service=probe)
+    _qualify(service._repo, data)
+
+    assert service.probe_idle_once() == 2
+    assert probe.calls == [(["i1", "i2"], False)]
+
+
+def test_runtime_idle_probe_is_throttled(monkeypatch):
+    import core.video_dispatch_runtime as runtime_module
+
+    calls: list[int] = []
+    clock = {"now": 0.0}
+
+    class Service:
+        def set_waker(self, waker):
+            self.waker = waker
+
+        def has_pending_work(self):
+            return False
+
+        def probe_idle_once(self):
+            calls.append(1)
+
+    monkeypatch.setattr(runtime_module.time, "monotonic", lambda: clock["now"])
+    runtime = runtime_module.DispatchRuntime(Service(), lambda *a, **k: None, interval=0.1)
+    runtime._maybe_probe_idle()
+    assert calls == [1]
+    runtime._maybe_probe_idle()
+    assert calls == [1]
+    clock["now"] += 30.0
+    runtime._maybe_probe_idle()
+    assert calls == [1, 1]
+
+
 def test_default_async_gate_uses_config_and_schema_meta(monkeypatch):
     from config import Config
     from core.video_async_impact import ASYNC_CONFIRM_KEY

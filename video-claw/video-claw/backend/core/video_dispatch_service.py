@@ -894,6 +894,37 @@ class DispatchService:
 
     # ── 派发 ──
 
+    def probe_idle_once(self) -> int:
+        """无排队作业时的周期探针（设计 §6.3）：只探测合格启用成员，waiting=False。"""
+        if self._probe_service is None or self._stopped or self._postprocess_stop.is_set():
+            return 0
+        if self._configuration_error or not self._dispatch_enabled():
+            return 0
+        try:
+            runtime = self.runtime()
+        except Exception:  # noqa: BLE001 - 周期健康探测失败不得影响派发循环
+            return 0
+        if not runtime.dispatch_enabled:
+            return 0
+        targets: List[RuntimeInstance] = []
+        seen: set[str] = set()
+        for profile in runtime.profiles.values():
+            if not profile.enabled:
+                continue
+            for instance in runtime.eligible_members(profile.profile_id):
+                if instance.instance_id in seen:
+                    continue
+                seen.add(instance.instance_id)
+                targets.append(instance)
+        if not targets:
+            return 0
+        try:
+            self._probe_service.tick(targets, waiting=False)
+        except Exception:  # noqa: BLE001 - 探针失败不阻断空转循环
+            logger.warning("idle probe tick failed", exc_info=True)
+            return 0
+        return len(targets)
+
     def dispatch_once(
         self,
         transport_factory: Callable[[RuntimeInstance, Mapping[str, Any]], DispatchTransport],
