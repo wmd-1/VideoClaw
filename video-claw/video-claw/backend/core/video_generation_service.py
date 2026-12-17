@@ -14,6 +14,18 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 from core.video_reference_gate import limit_reference_images
 
 
+def _is_dispatch_unavailable(exc: BaseException) -> bool:
+    """延迟导入避免与 video_dispatch_service 的循环依赖。"""
+    from core.video_dispatch_service import DispatchUnavailable
+
+    return isinstance(exc, DispatchUnavailable)
+
+
+# 账本不可用时的查询退避：避免数据库恢复期间被高频重试持续冲击连接池。
+_LEDGER_BACKOFF_BASE = 0.5
+_LEDGER_BACKOFF_MAX = 5.0
+
+
 # 隔离原因分级：只有这些原因代表作业已明确不可恢复，等待方应立即收口。
 # heartbeat_stale/startup_residue/boot_changed/cancel_confirmed_pending 可能仍在运行或等待排空，
 # 必须继续核对，不能因 90 秒心跳误杀。
@@ -436,8 +448,13 @@ class VideoGenerationService:
             except TypeError:
                 # 兼容只接收 job_id 的测试 Fake/旧调用点。
                 self._dispatch.cancel_job(job_id)
-        except Exception:  # noqa: BLE001 - 停止/超时必须继续收尾
-            logger.warning("cancel job failed: %s", job_id, exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - 停止/超时必须继续收尾
+            if _is_dispatch_unavailable(exc):
+                logger.warning(
+                    "cancel job failed: %s (dispatch ledger unavailable: %s)", job_id, exc
+                )
+            else:
+                logger.warning("cancel job failed: %s", job_id, exc_info=True)
 
     def fail_orphaned_queued_jobs(
         self, *, owner: str, source_id: str, keep_execution_id: Optional[str] = None
@@ -465,8 +482,11 @@ class VideoGenerationService:
             return ""
         try:
             return str(getter(job_id) or "")
-        except Exception:  # noqa: BLE001 - 诊断失败不阻断等待
-            logger.warning("quarantine reason lookup failed: %s", job_id, exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - 诊断失败不阻断等待
+            if _is_dispatch_unavailable(exc):
+                logger.warning("quarantine reason lookup unavailable: %s", job_id)
+            else:
+                logger.warning("quarantine reason lookup failed: %s", job_id, exc_info=True)
             return ""
 
     @staticmethod
@@ -608,6 +628,8 @@ class VideoGenerationService:
         self._register_waits(registered)
         results: Dict[str, Dict[str, Any]] = {}
         last_state: Dict[str, str] = {}
+        ledger_warning_at = 0.0
+        ledger_backoff = 0.0
 
         def emit(item_id: str, state: str, payload: Dict[str, Any]) -> None:
             if last_state.get(item_id) == state:
@@ -630,7 +652,12 @@ class VideoGenerationService:
                     break
                 if deadline is not None and time.monotonic() >= deadline:
                     for item_id, job_id in list(pending.items()):
-                        job = self._dispatch.get_job(job_id)
+                        try:
+                            job = self._dispatch.get_job(job_id)
+                        except Exception as exc:
+                            if not _is_dispatch_unavailable(exc):
+                                raise
+                            job = None
                         state = str((job or {}).get("state") or last_state.get(item_id) or "")
                         code = self._timeout_error_code(state)
                         self._cancel_job(job_id)
@@ -643,8 +670,32 @@ class VideoGenerationService:
                         pending.pop(item_id, None)
                     break
 
+                ledger_unavailable = False
                 for item_id, job_id in list(pending.items()):
-                    job = self._dispatch.get_job(job_id)
+                    try:
+                        job = self._dispatch.get_job(job_id)
+                    except Exception as exc:
+                        if not _is_dispatch_unavailable(exc):
+                            raise
+                        now = time.monotonic()
+                        if now - ledger_warning_at >= 30.0:
+                            ledger_warning_at = now
+                            logger.warning(
+                                "video generation wait: dispatch ledger unavailable (%s); retrying",
+                                exc,
+                            )
+                        ledger_unavailable = True
+                        if ledger_backoff <= 0:
+                            ledger_backoff = max(self._poll_interval, _LEDGER_BACKOFF_BASE)
+                        else:
+                            ledger_backoff = max(
+                                self._poll_interval,
+                                min(_LEDGER_BACKOFF_MAX, ledger_backoff * 2),
+                            )
+                        # 账本是共享资源：一次不可用即跳过本轮其余作业，避免逐 job 冲击。
+                        break
+                    # 任一次成功即复位退避，恢复后回到正常轮询频率。
+                    ledger_backoff = 0.0
                     if job is None:
                         continue
                     state = str(job.get("state") or "queued")
@@ -713,7 +764,16 @@ class VideoGenerationService:
                     else:
                         emit(item_id, state, {})
                 if pending:
-                    time.sleep(self._poll_interval)
+                    sleep_for = self._poll_interval
+                    if ledger_unavailable:
+                        sleep_for = max(sleep_for, ledger_backoff)
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            continue
+                        sleep_for = min(sleep_for, remaining)
+                    if sleep_for > 0:
+                        time.sleep(sleep_for)
         except BaseException:
             for job_id in list(pending.values()):
                 self._cancel_job(job_id)

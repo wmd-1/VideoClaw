@@ -88,6 +88,106 @@ def test_user_constructed_dataclass_cannot_forge_signature():
             now=100,
         )
 
+def test_wait_retries_while_dispatch_ledger_unavailable(monkeypatch):
+    import core.video_generation_service as vgs
+    from core.video_dispatch_service import DispatchUnavailable
+
+    monkeypatch.setattr(vgs, "_LEDGER_BACKOFF_BASE", 0.01)
+    monkeypatch.setattr(vgs, "_LEDGER_BACKOFF_MAX", 0.05)
+
+    class Dispatch:
+        def __init__(self):
+            self.polls = 0
+            self.cancelled = []
+
+        def get_job(self, job_id):
+            self.polls += 1
+            if self.polls <= 2:
+                raise DispatchUnavailable("调度账本不可用：server closed the connection")
+            return {
+                "job_id": job_id,
+                "state": "succeeded",
+                "result_json": {"download": {"save_path": "/tmp/out.mp4"}},
+            }
+
+        def cancel_job(self, job_id, transport_factory=None):
+            self.cancelled.append(job_id)
+            raise DispatchUnavailable("调度账本不可用：server closed the connection")
+
+    dispatch = Dispatch()
+    handle = BatchHandle(batch_id="b", owner="u", job_ids={"seg": "job-1"})
+    results = VideoGenerationService(dispatch, poll_interval=0.01).wait(handle, timeout=1)
+    assert results["seg"]["state"] == "succeeded"
+    assert dispatch.cancelled == []
+    assert dispatch.polls >= 3
+
+
+def test_wait_ledger_backoff_skips_siblings_and_resets_on_success(monkeypatch):
+    import time
+
+    import core.video_generation_service as vgs
+    from core.video_dispatch_service import DispatchUnavailable
+
+    sleeps = []
+
+    class FakeTime:
+        monotonic = staticmethod(time.monotonic)
+
+        @staticmethod
+        def sleep(seconds):
+            sleeps.append(seconds)
+
+    monkeypatch.setattr(vgs, "time", FakeTime)
+
+    class Dispatch:
+        def __init__(self):
+            self.calls = []
+            self.cancelled = []
+
+        def get_job(self, job_id):
+            self.calls.append(job_id)
+            if job_id == "job-a":
+                if self.calls.count("job-a") <= 2:
+                    raise DispatchUnavailable("ledger down")
+                return {"job_id": job_id, "state": "succeeded", "result_json": {}}
+            if job_id == "job-b":
+                if self.calls.count("job-b") == 1:
+                    raise DispatchUnavailable("ledger down")
+                return {"job_id": job_id, "state": "succeeded", "result_json": {}}
+            return {"job_id": job_id, "state": "succeeded", "result_json": {}}
+
+        def cancel_job(self, job_id, transport_factory=None):
+            self.cancelled.append(job_id)
+            return {}
+
+    dispatch = Dispatch()
+    handle = BatchHandle(batch_id="b", owner="u", job_ids={"a": "job-a", "b": "job-b"})
+    results = VideoGenerationService(dispatch, poll_interval=0.2).wait(handle, timeout=100)
+    assert results["a"]["state"] == "succeeded"
+    assert results["b"]["state"] == "succeeded"
+    assert dispatch.cancelled == []
+    # 第一轮 job-a 失败后跳过 job-b；退避 0.5 → 1.0；
+    # job-a 成功后复位，job-b 失败重新从 0.5 起退避。
+    assert dispatch.calls == ["job-a", "job-a", "job-a", "job-b", "job-b"]
+    assert sleeps == [0.5, 1.0, 0.5]
+
+
+def test_wait_timeout_during_dispatch_outage_uses_last_state():
+    from core.video_dispatch_service import DispatchUnavailable
+
+    class Dispatch:
+        def get_job(self, job_id):
+            raise DispatchUnavailable("调度账本不可用：server closed the connection")
+
+        def cancel_job(self, job_id, transport_factory=None):
+            raise DispatchUnavailable("调度账本不可用：server closed the connection")
+
+    handle = BatchHandle(batch_id="b", owner="u", job_ids={"seg": "job-1"})
+    results = VideoGenerationService(Dispatch(), poll_interval=0.01).wait(handle, timeout=0.03)
+    assert results["seg"]["state"] == "failed"
+    assert results["seg"]["error"]["error_code"] == "queue_timeout"
+
+
 def test_wait_unknown_returns_failed_without_releasing_slot():
     class Dispatch:
         def get_job(self, job_id):
