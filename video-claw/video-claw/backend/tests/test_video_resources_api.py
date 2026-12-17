@@ -1190,6 +1190,69 @@ def test_profiles_aggregate_real_probe_observation(client, monkeypatch, tmp_path
     assert observation["state"] == "busy"
     assert observation["coverage"] == "complete"
     assert observation["stale"] is False
+    profile = payload["profiles"][0]
+    assert profile["state"] == "busy"
+    assert profile["dispatchable"] is False
+    assert "busy" in profile["blocking_reasons"]
+
+
+def test_profiles_reflect_external_busy_and_shared_probe_gate(client, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    path = _install(monkeypatch, tmp_path)
+    values = _pool()
+    values["video_instances"][0]["access_mode"] = "shared"
+    write_pool_config(path, values)
+    _save_evidence(path)
+    current = {"state": "busy", "coverage": "complete"}
+
+    def last_observation(instance_id):
+        return (
+            SimpleNamespace(
+                state=current["state"],
+                coverage=current["coverage"],
+                observed_at="2026-12-17T00:00:00Z",
+            ),
+            time.time(),
+        )
+
+    fake_service = SimpleNamespace(
+        stopped=False,
+        draining_profiles=set(),
+        draining_instances=set(),
+        probe_service=SimpleNamespace(last_observation=last_observation),
+    )
+    monkeypatch.setattr(
+        "core.video_dispatch_runtime.get_dispatch_runtime",
+        lambda: SimpleNamespace(service=fake_service),
+    )
+    owner = {"X-User-Login-Name": "owner"}
+    try:
+        busy = client.get("/api/video/profiles", headers=owner).json()["profiles"][0]
+        assert busy["state"] == "busy"
+        assert busy["dispatchable"] is False
+        assert "busy" in busy["blocking_reasons"]
+
+        summary = client.get("/api/video/resources/summary", headers=owner).json()
+        assert summary["nodes"] == {
+            "available": 1, "idle": 0, "running": 0, "quarantined": 0, "external_busy": 1,
+        }
+        assert summary["by_profile"][0]["state"] == "busy"
+        assert summary["by_profile"][0]["external_busy"] == 1
+
+        current.update(state="unknown", coverage="none")
+        unknown = client.get("/api/video/profiles", headers=owner).json()["profiles"][0]
+        assert unknown["state"] == "ready"
+        assert unknown["dispatchable"] is False
+        assert "probe_unknown" in unknown["blocking_reasons"]
+
+        current.update(state="idle", coverage="complete")
+        idle = client.get("/api/video/profiles", headers=owner).json()["profiles"][0]
+        assert idle["state"] == "ready"
+        assert idle["dispatchable"] is True
+        assert idle["blocking_reasons"] == []
+    finally:
+        _clear_resource_state()
 
 
 def test_exclusive_sglang_can_qualify_without_metrics_but_shared_cannot(
@@ -1385,6 +1448,7 @@ def test_resource_summary_reports_node_counts_and_quarantined(client, monkeypatc
             "idle": 1,
             "running": 1,
             "quarantined": 1,
+            "external_busy": 0,
         }
         by_profile = {row["profile_id"]: row for row in body["by_profile"]}
         assert by_profile["pool-a"] == {
@@ -1395,6 +1459,7 @@ def test_resource_summary_reports_node_counts_and_quarantined(client, monkeypatc
             "idle": 1,
             "running": 1,
             "quarantined": 1,
+            "external_busy": 0,
             "queued_jobs": 1,
         }
         assert by_profile["pool-b"] == {
@@ -1405,6 +1470,7 @@ def test_resource_summary_reports_node_counts_and_quarantined(client, monkeypatc
             "idle": 1,
             "running": 0,
             "quarantined": 0,
+            "external_busy": 0,
             "queued_jobs": 0,
         }
     finally:

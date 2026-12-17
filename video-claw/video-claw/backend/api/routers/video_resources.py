@@ -237,6 +237,47 @@ def _unconfirmed_models(snapshot) -> set[str]:
     return set(unconfirmed_async_models(impacts, confirmed_models=confirmed))
 
 
+_OBSERVATION_MAX_AGE_SECONDS = 15.0
+
+
+def _probe_observations(instances: Dict[str, dict]) -> Dict[str, Any]:
+    """读取探针缓存的最近观测；GET 不触发实时探测（设计 §10.4.1）。"""
+    from core.video_dispatch_runtime import get_dispatch_runtime
+
+    runtime = get_dispatch_runtime()
+    service = runtime.service if runtime is not None else None
+    probe_service = getattr(service, "probe_service", None) if service is not None else None
+    getter = getattr(probe_service, "last_observation", None)
+    observations: Dict[str, Any] = {}
+    if callable(getter):
+        for row in instances.values():
+            instance_id = str(row.get("instance_id") or "")
+            if not instance_id:
+                continue
+            try:
+                observation = getter(instance_id)
+            except Exception:  # noqa: BLE001 - 观测读取失败不得影响只读接口
+                observation = None
+            if observation is not None:
+                observations[instance_id] = observation
+    return observations
+
+
+def _observation_snapshot(entry: Any, now: float) -> tuple[str, str, float, bool]:
+    """(state, coverage, age, fresh)：仅消费最近 15 秒内的观测判定准入。"""
+    if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+        return "", "", -1.0, False
+    observation, epoch = entry
+    state = str(getattr(observation, "state", "") or "").strip().lower()
+    coverage = str(getattr(observation, "coverage", "") or "complete").strip().lower()
+    try:
+        age = float(now) - float(epoch)
+    except (TypeError, ValueError):
+        return state, coverage, -1.0, False
+    fresh = age <= _OBSERVATION_MAX_AGE_SECONDS
+    return state, coverage, max(0.0, age), fresh
+
+
 def _observation_view(
     instance_ids: List[str], observations: Dict[str, Any]
 ) -> dict:
@@ -252,15 +293,29 @@ def _observation_view(
             "coverage": "none",
             "stale": True,
         }
-    states = {str(observation.state) for observation, _epoch in samples}
+    states = {str(getattr(observation, "state", "") or "").lower() for observation, _epoch in samples}
     state = next(iter(states)) if len(states) == 1 else "mixed"
     epochs = [float(epoch) for _observation, epoch in samples]
     oldest = min(samples, key=lambda item: item[1])
+    coverages = [
+        str(getattr(observation, "coverage", "") or "complete").strip().lower()
+        for observation, _epoch in samples
+    ]
+    missing = len(samples) < len(instance_ids)
+    if missing or any(value != "complete" for value in coverages):
+        coverage = "partial" if samples else "none"
+    else:
+        coverage = "complete"
+    stale = (
+        missing
+        or any(value != "complete" for value in coverages)
+        or time.time() - min(epochs) > _OBSERVATION_MAX_AGE_SECONDS
+    )
     return {
         "state": state,
         "observed_at": oldest[0].observed_at,
-        "coverage": "complete" if len(samples) == len(instance_ids) else "partial",
-        "stale": bool(epochs) and time.time() - min(epochs) > 15,
+        "coverage": coverage,
+        "stale": stale,
     }
 
 
@@ -283,17 +338,53 @@ def _profile_view(
         row for row in enabled_members if _qualification_ok(row, snapshot, blocked_models)
     ]
     qualified_ids = {str(row.get("instance_id")) for row in qualified}
-    free = {
-        str(row.get("instance_id"))
-        for row in qualified
-        if str(row.get("instance_id")) not in active_instances
-    }
+    now = time.time()
+    observations = observations or {}
+    occupied_keys: Dict[str, bool] = {}
+    dispatchable_slots = 0
+    blocking: List[str] = []
+    for row in qualified:
+        instance_id = str(row.get("instance_id") or "")
+        resource_key = str(row.get("resource_key") or instance_id)
+        access_mode = str(row.get("access_mode") or "exclusive").strip().lower()
+        local_occupied = instance_id in active_instances
+        probe_state, probe_coverage, _age, fresh = _observation_snapshot(
+            observations.get(instance_id), now
+        )
+        reliable_busy = fresh and probe_state == "busy"
+        occupied_keys[resource_key] = (
+            occupied_keys.get(resource_key, False) or local_occupied or reliable_busy
+        )
+        if reliable_busy and "busy" not in blocking:
+            blocking.append("busy")
+        if local_occupied or reliable_busy:
+            continue
+        if access_mode == "shared":
+            # shared 必须由新鲜且覆盖完整的 idle 观测证明可派发；unknown/unreachable
+            # 或缺失/过期都不算空闲（GET 不发探测，最终派发仍会按需复查）。
+            if (
+                not fresh
+                or probe_state != "idle"
+                or probe_coverage != "complete"
+            ):
+                if probe_state == "busy" and fresh:
+                    reason = "busy"
+                else:
+                    reason = "probe_unknown"
+                if reason not in blocking:
+                    blocking.append(reason)
+                continue
+        dispatchable_slots += 1
+
     if not profile.get("enabled", True) or not qualified:
         state = "not_ready"
-    elif not free:
+    elif occupied_keys and all(occupied_keys.values()):
         state = "busy"
     else:
         state = "ready"
+    dispatchable = state == "ready" and dispatchable_slots > 0
+    if state == "busy" and "busy" not in blocking:
+        blocking.append("busy")
     missing = []
     if not profile.get("enabled", True):
         missing.append({"field": f"video_profiles.{profile.get('id')}.enabled", "code": "disabled"})
@@ -307,12 +398,13 @@ def _profile_view(
         "revision": profile.get("revision"),
         "enabled": bool(profile.get("enabled", True)),
         "state": state,
-        "dispatchable": state == "ready" and bool(free),
+        "dispatchable": dispatchable,
         "contracts": sorted((profile.get("contracts") or {}).keys()),
         "instances": [row.get("instance_id") for row in members],
         "missing": missing,
+        "blocking_reasons": blocking,
         "observation": _observation_view(
-            sorted(qualified_ids), observations or {}
+            sorted(qualified_ids), observations
         ),
         "queued_jobs": int((job_counts or {}).get("queued") or 0),
         "inflight_jobs": int((job_counts or {}).get("inflight") or 0),
@@ -328,14 +420,7 @@ def _profile_payload(snapshot) -> dict:
 
     runtime = get_dispatch_runtime()
     service = runtime.service if runtime is not None else None
-    observations: Dict[str, Any] = {}
-    probe_service = service.probe_service if service is not None else None
-    if probe_service is not None:
-        for row in instances.values():
-            instance_id = str(row.get("instance_id") or "")
-            observation = probe_service.last_observation(instance_id)
-            if observation is not None:
-                observations[instance_id] = observation
+    observations = _probe_observations(instances)
     job_counts = VideoDispatchRepo().job_counts_by_profile()
     profiles = [
         _profile_view(
@@ -353,11 +438,17 @@ def _profile_payload(snapshot) -> dict:
     stopped = bool(service is not None and service.stopped)
     draining_profiles = set(service.draining_profiles) if service is not None else set()
     draining_instances = set(service.draining_instances) if service is not None else set()
+    dispatch_enabled = bool(getattr(Config, "VIDEO_DISPATCH_ENABLED", True)) and not stopped
     for profile in profiles:
         if profile["id"] in draining_profiles:
             profile["state"] = "not_ready"
             profile["dispatchable"] = False
-            profile.setdefault("blocking_reasons", []).append("pool_draining")
+            if "pool_draining" not in profile.setdefault("blocking_reasons", []):
+                profile["blocking_reasons"].append("pool_draining")
+        if not dispatch_enabled:
+            profile["dispatchable"] = False
+            if "dispatch_disabled" not in profile.setdefault("blocking_reasons", []):
+                profile["blocking_reasons"].append("dispatch_disabled")
     defaults = snapshot.data["video_dispatch"]["default_profiles"]
     default_ok = bool(defaults) and all(
         any(profile["id"] == pool_id and profile["state"] == "ready" for profile in profiles)
@@ -365,8 +456,7 @@ def _profile_payload(snapshot) -> dict:
     )
     dispatch_config = snapshot.data.get("video_dispatch") or {}
     return {
-        "dispatch_enabled": bool(getattr(Config, "VIDEO_DISPATCH_ENABLED", True))
-        and not stopped,
+        "dispatch_enabled": dispatch_enabled,
         "dispatch_stopped": stopped,
         "draining_profiles": sorted(draining_profiles),
         "draining_instances": sorted(draining_instances),
@@ -448,6 +538,17 @@ def _node_summary(snapshot, payload: dict, repo: VideoDispatchRepo) -> tuple[dic
     profile_views = {str(item.get("id") or ""): item for item in payload.get("profiles") or []}
     boot_id = str(getattr(Config, "BOOT_ID", ""))
     now = time.time()
+    observations = _probe_observations(instances)
+    external_busy_keys: set[str] = set()
+    for row in instances.values():
+        instance_id = str(row.get("instance_id") or "")
+        state, _coverage, _age, fresh = _observation_snapshot(
+            observations.get(instance_id), now
+        )
+        if fresh and state == "busy":
+            resource_key = str(row.get("resource_key") or "")
+            if resource_key:
+                external_busy_keys.add(resource_key)
 
     def _is_qualified(instance: dict) -> bool:
         if str(instance.get("model_id") or "") in blocked_models:
@@ -463,12 +564,14 @@ def _node_summary(snapshot, payload: dict, repo: VideoDispatchRepo) -> tuple[dic
     def _bucket(keys: set[str]) -> dict:
         quarantined = keys & quarantined_keys
         running = (keys & active_keys) - quarantined
-        idle = keys - active_keys - quarantined
+        external = (keys & external_busy_keys) - active_keys - quarantined
+        idle = keys - active_keys - quarantined - external
         return {
             "available": len(keys),
             "idle": len(idle),
             "running": len(running),
             "quarantined": len(quarantined),
+            "external_busy": len(external),
         }
 
     all_eligible_keys: set[str] = set()
