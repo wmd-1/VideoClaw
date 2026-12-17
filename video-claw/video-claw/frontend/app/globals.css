@@ -1,5 +1,43 @@
 @import "tailwindcss";
 
+/*
+ * Chrome 108 兼容：Tailwind v4 渐变默认带 oklab 插值，108 不支持该插值会整条
+ * 丢弃 background-image（按钮/进度条渐变背景变透明）。这里用无插值方向覆盖全部
+ * 8 个方向，同时覆盖旧类 bg-gradient-to-* 与 v4 新类 bg-linear-to-*。
+ */
+.bg-gradient-to-t,
+.bg-linear-to-t {
+  --tw-gradient-position: to top;
+}
+.bg-gradient-to-tr,
+.bg-linear-to-tr {
+  --tw-gradient-position: to top right;
+}
+.bg-gradient-to-r,
+.bg-linear-to-r {
+  --tw-gradient-position: to right;
+}
+.bg-gradient-to-br,
+.bg-linear-to-br {
+  --tw-gradient-position: to bottom right;
+}
+.bg-gradient-to-b,
+.bg-linear-to-b {
+  --tw-gradient-position: to bottom;
+}
+.bg-gradient-to-bl,
+.bg-linear-to-bl {
+  --tw-gradient-position: to bottom left;
+}
+.bg-gradient-to-l,
+.bg-linear-to-l {
+  --tw-gradient-position: to left;
+}
+.bg-gradient-to-tl,
+.bg-linear-to-tl {
+  --tw-gradient-position: to top left;
+}
+
 :root {
   --background: #ffffff;
   --foreground: #101014;

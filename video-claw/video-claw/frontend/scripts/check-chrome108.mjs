@@ -57,6 +57,7 @@ const FORBIDDEN_APIS = [
 const FORBIDDEN_CSS = [
   [/\b(?:color-mix|light-dark)\(/, 'color-mix()/light-dark() 需要 Chrome 111/123，需自带上限回退'],
   [/\b(?:oklch|oklab|lab|lch)\(/, 'CSS Color 4 色彩函数需要 Chrome 111，需自带上限回退'],
+  [/\bin\s+(?:oklab|oklch)\b/, 'CSS 渐变插值 in oklab/oklch 需要 Chrome 111，108 会整条丢弃渐变；改用普通方向并在 globals.css 覆盖'],
   [/@starting-style\b/, '@starting-style 需要 Chrome 117'],
   [/@scope\b/, '@scope 需要 Chrome 118'],
   [/text-wrap:\s*(?:balance|pretty)/, 'text-wrap: balance/pretty 需要 Chrome 114/117'],
@@ -247,39 +248,113 @@ function scanBuiltCss(file) {
   if (/-current(?:color)?\\\/\d{1,3}\{/.test(css)) {
     violations.push(`${rel}  仍在使用 currentColor 的透明度工具类，108 上会回退成实色`);
   }
+  for (const item of findGradientViolations(css)) {
+    violations.push(`${rel}  ${item}`);
+  }
   // 产物侧也要卡 scrollbar-width：Tailwind 后续可能生成裸声明，源码侧规则拦不到
   checkScrollbarWidth(file, css, 1, 'built-css');
 }
 
-// 1) 源码扫描
-for (const dir of SRC_DIRS) {
-  for (const file of walk(path.join(ROOT, dir))) {
-    const ext = path.extname(file);
-    if (JS_EXTS.has(ext) || CSS_EXTS.has(ext)) scanSourceFile(file);
+const GRADIENT_DIRECTION_VALUES = {
+  t: 'to top',
+  tr: 'to top right',
+  r: 'to right',
+  br: 'to bottom right',
+  b: 'to bottom',
+  bl: 'to bottom left',
+  l: 'to left',
+  tl: 'to top left',
+};
+
+/**
+ * 产物侧渐变插值门禁：Tailwind v4 的 bg-gradient-to-* / bg-linear-to-* 会输出
+ * `--tw-gradient-position: to <dir> in oklab`，Chrome 108 不认识 `in oklab` 会把整条
+ * background-image 丢弃。globals.css 用无插值方向覆盖，这里确保每次出现都有后续覆盖，
+ * 并拦截任意值/内联产物里直接写进值中的 `in oklab/oklch`。
+ */
+export function findGradientViolations(css) {
+  const violations = [];
+  const rules = [];
+  const ruleRe = /([^{}]+)\{([^{}]*)\}/g;
+  let match;
+  while ((match = ruleRe.exec(css)) !== null) {
+    rules.push({
+      start: match.index,
+      end: match.index + match[0].length,
+      selector: match[1],
+      body: match[2],
+    });
   }
-}
-
-// 2) browserslist 必须显式声明（否则 Next 按 chrome 111 编译）
-const pkg = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf-8'));
-if (!pkg.browserslist) {
-  violations.push('package.json  缺少 browserslist，Next 会默认按 chrome 111 编译');
-}
-
-// 3) 产物扫描（可选）
-if (WITH_DIST) {
-  const cssFiles = findBuiltCss();
-  if (cssFiles.length === 0) {
-    violations.push('未找到构建产物 CSS，请先 npm run build（或去掉 --dist）');
+  const classNameRe = /\.(bg-(?:gradient|linear)-to-(t|tr|r|br|b|bl|l|tl))(?![a-zA-Z0-9_-])/g;
+  for (let index = 0; index < rules.length; index += 1) {
+    const rule = rules[index];
+    if (!/--tw-gradient-position\s*:[^;}]*\bin\s+ok(?:lab|lch)\b/i.test(rule.body)) continue;
+    const classes = [];
+    for (const item of rule.selector.matchAll(classNameRe)) {
+      if (!classes.includes(item[1])) classes.push(item[1]);
+    }
+    if (classes.length === 0) {
+      violations.push('渐变方向使用 Chrome 108 不支持的 in oklab/oklch 插值，且无法识别对应方向工具类');
+      continue;
+    }
+    for (const cls of classes) {
+      const suffix = cls.split('-to-').pop();
+      const expected = GRADIENT_DIRECTION_VALUES[suffix];
+      const overridden = rules.slice(index + 1).some((later) => {
+        if (!new RegExp(`\\.${cls}(?![a-zA-Z0-9_-])`).test(later.selector)) return false;
+        if (/\bin\s+ok(?:lab|lch)\b/i.test(later.body)) return false;
+        return new RegExp(
+          `--tw-gradient-position\\s*:\\s*${expected}(?=\\s*(?:[;}]|$))`,
+          'i',
+        ).test(later.body);
+      });
+      if (!overridden) {
+        violations.push(`${cls} 使用 Chrome 108 不支持的渐变插值，缺少后续无插值 --tw-gradient-position 覆盖`);
+      }
+    }
   }
-  cssFiles.forEach(scanBuiltCss);
+  const directGradientRe = /(?:linear|radial|conic)-gradient\([^)}]*\bin\s+ok(?:lab|lch)\b/gi;
+  for (const direct of css.matchAll(directGradientRe)) {
+    violations.push(`CSS 值直接使用 Chrome 108 不支持的渐变插值：${direct[0].slice(0, 120)}`);
+  }
+  return violations;
 }
 
-if (violations.length > 0) {
-  console.error('[chrome108] 发现不兼容 Chrome 108 的用法：');
-  violations.forEach((item) => console.error('  - ' + item));
-  process.exit(1);
+function runCli() {
+  // 1) 源码扫描
+  for (const dir of SRC_DIRS) {
+    for (const file of walk(path.join(ROOT, dir))) {
+      const ext = path.extname(file);
+      if (JS_EXTS.has(ext) || CSS_EXTS.has(ext)) scanSourceFile(file);
+    }
+  }
+
+  // 2) browserslist 必须显式声明（否则 Next 按 chrome 111 编译）
+  const pkg = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf-8'));
+  if (!pkg.browserslist) {
+    violations.push('package.json  缺少 browserslist，Next 会默认按 chrome 111 编译');
+  }
+
+  // 3) 产物扫描（可选）
+  if (WITH_DIST) {
+    const cssFiles = findBuiltCss();
+    if (cssFiles.length === 0) {
+      violations.push('未找到构建产物 CSS，请先 npm run build（或去掉 --dist）');
+    }
+    cssFiles.forEach(scanBuiltCss);
+  }
+
+  if (violations.length > 0) {
+    console.error('[chrome108] 发现不兼容 Chrome 108 的用法：');
+    violations.forEach((item) => console.error('  - ' + item));
+    process.exit(1);
+  }
+
+  console.log(
+    `[chrome108] OK：源码 ${SRC_DIRS.join('/')} 无 Chrome>108 API/CSS${WITH_DIST ? '，产物 CSS 回退齐全' : ''}`,
+  );
 }
 
-console.log(
-  `[chrome108] OK：源码 ${SRC_DIRS.join('/')} 无 Chrome>108 API/CSS${WITH_DIST ? '，产物 CSS 回退齐全' : ''}`,
-);
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  runCli();
+}
