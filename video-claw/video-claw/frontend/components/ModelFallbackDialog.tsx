@@ -74,7 +74,7 @@ const TASKS_INVALID_COPY: FallbackCopy = {
 
 const POOL_COPY: FallbackCopy = {
   title: '视频资源池暂不可用',
-  body: '请管理员检查资源池实例、资格与调度开关；也可以切换到“手动指定模型”完成本次生成。',
+  body: '视频资源拥堵，请稍后重试。',
   hint: '本步骤未启动生成；资源池恢复后重试即可，已完成的片段会保留。',
   canUpload: false,
 };
@@ -174,7 +174,7 @@ export default function ModelFallbackDialog({
           <p className="mt-1.5 text-amber-600">{copy.hint}</p>
           {!canChangeModel && (
             <p className="mt-1.5 text-amber-700">
-              生成配置由管理员统一管理，请联系管理员处理模型配置。
+              视频模型资源紧张，排队人数较多，请稍后重试。
             </p>
           )}
         </div>

@@ -457,7 +457,7 @@ def _preflight_auto_video_pool(stage: str, values: dict) -> None:
             status_code=409,
             detail=VideoDispatchDetail(
                 error_code=POOL_NOT_READY,
-                reason="资源池已开启但暂无就绪实例",
+                reason="资源池已开启但排队人数较多，请稍后重试",
                 mode="auto",
                 stage=stage,
                 missing=[
