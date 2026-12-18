@@ -347,8 +347,9 @@ def test_short_story_sentences_are_not_deleted():
     applied = script_cleaning.apply_model_decisions(result, [{"line": 0, "kind": "non_content"}])
     assert applied["removed"] == 0
     assert "他转过身。" in result.clean_lines
-    # 不带引号的说话行同样受保护：既不能删除，也不能被改成画面描述
-    assert script_cleaning._non_content_allowed("老板：他转过身。") is False
+    # 行首是已知角色名的不带引号说话行受保护；行首是其他标签的行以模型为准
+    assert script_cleaning._non_content_allowed("老板：他转过身。", ["老板"]) is False
+    assert script_cleaning._non_content_allowed("整体风格：温暖写实的插画风格。") is True
     result = script_cleaning.clean_script("老板：他转过身。\n客户经理：“请问需要办理什么业务？”")
     applied = script_cleaning.apply_model_decisions(result, [
         {"line": 0, "kind": "non_content"}, {"line": 0, "kind": "scene_desc"},
@@ -369,6 +370,46 @@ def test_short_story_sentences_are_not_deleted():
     # 行首标签以「单位」「背景」等说明性词结尾的说明行，同样交给模型决定
     assert script_cleaning._non_content_allowed("协助单位：某某银行某某支行。") is True
     assert script_cleaning._non_content_allowed("项目背景：本片用于展示柜台债业务的推广成果。") is True
+
+
+# 分镜式脚本的括号标签写法（取自会话 1797564796603 的剧本，内容有精简）
+BRACKET_LABEL_SCRIPT = "\n".join([
+    "《康养小秘书》",
+    "整体风格：温暖写实的插画风格。",
+    "场景一 · 张阿姨的担忧（≤13秒）",
+    "【画面】家中客厅，张阿姨坐在沙发上刷手机。",
+    "【台词】",
+    "张阿姨（喃喃自语）：“挑哪家好？”",
+    "【配乐／音效】低沉钢琴单音，缓慢。",
+    "【AI提示词】温暖写实动画风格，中景，慈祥的老年女性坐在沙发上。",
+    "【字幕】康养小秘书 ／ 某分行方案",
+    "【过渡】视频结束，切到 PPT 首页。",
+    "本脚本为配套演示视频，全片无解说旁白。",
+])
+
+
+def test_bracket_labels_are_classified_without_the_model():
+    # 分镜式脚本里的括号标签：画面生成提示与单独成行的「台词」标签由规则清理，
+    # 配乐/音效与字幕是叠加层；风格说明、场景标题、过渡说明以模型的判断为准
+    result = script_cleaning.clean_script(BRACKET_LABEL_SCRIPT)
+    kinds = {info.get("kind") for info in result.line_info.values()}
+    assert {"sfx", "subtitle"} <= kinds
+    assert not any(line.strip().startswith(("【AI提示词】", "【台词】")) for line in result.clean_lines)
+    flagged = [
+        pos for pos, line in enumerate(result.clean_lines)
+        if line.strip().startswith(("整体风格：", "场景一", "【过渡】", "本脚本为"))
+    ]
+    applied = script_cleaning.apply_model_decisions(
+        result, [{"line": pos, "kind": "non_content"} for pos in flagged], character_names=["张阿姨"],
+    )
+    assert applied["removed"] == len(flagged) == 4
+    assert result.summary.get("model_rejected") == []
+    assert [line for line in result.clean_lines if line.strip()] == [
+        "【画面】家中客厅，张阿姨坐在沙发上刷手机。",
+        "张阿姨（喃喃自语）：“挑哪家好？”",
+        "【配乐／音效】低沉钢琴单音，缓慢。",
+        "【字幕】康养小秘书 ／ 某分行方案",
+    ]
 
 
 def test_year_caption_is_not_a_shot_heading():
