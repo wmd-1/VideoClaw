@@ -148,6 +148,74 @@ def test_stop_clears_background_regeneration_running_overlay():
         workflow_engine._unregister_run(run)
 
 
+def test_progress_cannot_resurrect_overlay_after_stop_lock_race(monkeypatch):
+    """停止清理与进行中进度并发：已通过首次停止检查的进度在停止后不得重建覆盖层。"""
+    import threading
+    from types import SimpleNamespace
+
+    _new_session()
+    _set_status(SID, character_design="waiting")
+
+    def seed(after):
+        after.artifacts["character_design"] = {
+            "characters": [{
+                "id": "c1", "name": "甲", "description": "描述",
+                "selected": "", "versions": [], "status": "done",
+            }],
+            "settings": [],
+        }
+
+    workflow_engine._mutate(SID, seed)
+    run = _make_run(
+        SID, stage=WorkflowStage.CHARACTER_DESIGN, execution_id="exec-bg-race", background=True,
+    )
+    run.publisher = SimpleNamespace(display=lambda value: value)
+    workflow_engine._register_run(run)
+
+    checked = threading.Event()
+    errors = []
+    original_check = workflow_engine._run_stop_requested
+
+    def spy(current_run):
+        result = original_check(current_run)
+        if threading.current_thread().name == "progress-race":
+            checked.set()
+        return result
+
+    monkeypatch.setattr(workflow_engine, "_run_stop_requested", spy)
+
+    def progress_worker():
+        try:
+            workflow_engine._on_progress(
+                run, None, "角色设计", "正在生成: c1", 10,
+                {"asset_complete": {
+                    "type": "characters", "id": "c1", "status": "running", "versions": [],
+                }},
+            )
+        except BaseException as exc:  # noqa: BLE001 - 带回主线程断言
+            errors.append(exc)
+
+    try:
+        # 占住状态锁：进度通过首次停止检查后阻塞在锁上；持锁执行停止并清覆盖层，
+        # 解锁后进度取锁复核停止令牌，必须放弃写入。
+        with workflow_engine._state_lock:
+            worker = threading.Thread(target=progress_worker, name="progress-race")
+            worker.start()
+            assert checked.wait(2), "进度回调未通过首次停止检查"
+            workflow_engine.stop_session(SID)
+        worker.join(5)
+
+        assert not worker.is_alive()
+        assert errors == []
+        assert run.stop_event.is_set()
+        assert "character_design" not in (workflow_engine._overlays.get(SID) or {})
+        view = workflow_engine._view_dict(workflow_engine.get_state(SID), annotate=False)
+        items = (view["artifacts"].get("character_design") or {}).get("characters") or []
+        assert items and all(item.get("status") != "running" for item in items)
+    finally:
+        workflow_engine._unregister_run(run)
+
+
 def test_stopped_background_regeneration_ignores_late_done_event(monkeypatch):
     """已停止的后台单条重生成：迟到 done 事件不得提交产物或重算阶段状态。"""
     from types import SimpleNamespace

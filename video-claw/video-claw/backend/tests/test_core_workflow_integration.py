@@ -788,6 +788,87 @@ def test_user_selection_during_run_is_not_overwritten(monkeypatch):
     assert len(item["versions"]) == 3  # 晚到模型结果只作为新版本
 
 
+def test_background_regeneration_stop_then_continue_succeeds(client, monkeypatch):
+    """端到端：后台单条重生成 running → /stop → /status 无运行条目 → /continue 成功。"""
+    import threading
+
+    sid = _new_session()
+    _use_agent(monkeypatch, WorkflowStage.CHARACTER_DESIGN, _character_agent(b"v1"))
+    _run(WorkflowStage.CHARACTER_DESIGN, sid)
+    seeded = workflow_engine.get_state(sid).artifacts["character_design"]
+    assert seeded["characters"][0]["selected"]
+
+    reported = threading.Event()
+    errors = []
+
+    class BlockingBackgroundAgent(AgentInterface):
+        async def process(self, input_data, intervention=None):
+            self._report_progress("角色设计", "正在生成: c1", 10, data={
+                "asset_complete": {
+                    "type": "characters", "id": "c1", "status": "running", "versions": [],
+                },
+            })
+            reported.set()
+            while not self._is_cancelled():
+                await asyncio.sleep(0.02)
+            self._check_cancel()
+
+    monkeypatch.setitem(
+        workflow_engine.agent_factories,
+        WorkflowStage.CHARACTER_DESIGN,
+        lambda: BlockingBackgroundAgent(),
+    )
+    state = workflow_engine.get_state(sid)
+
+    def worker():
+        try:
+            asyncio.run(workflow_engine.execute_stage(
+                state, WorkflowStage.CHARACTER_DESIGN, {},
+                intervention={"regenerate_characters": ["c1"]},
+            ))
+        except BaseException as exc:  # noqa: BLE001 - 带回主线程断言
+            errors.append(exc)
+
+    headers = {"X-User-Login-Name": OWNER}
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    try:
+        assert reported.wait(10), "后台重生成未上报 running 条目"
+        before = client.get(f"/api/project/{sid}/status", headers=headers)
+        assert before.status_code == 200
+        before_body = before.json()
+        before_items = (before_body["artifacts"].get("character_design") or {}).get("characters") or []
+        assert any(item.get("status") == "running" for item in before_items)
+        assert before_body["status"]["character_design"] == "completed"
+
+        stopped = client.post(f"/api/project/{sid}/stop", headers=headers)
+        assert stopped.status_code == 200
+        thread.join(5)
+        assert not thread.is_alive(), "停止后后台重生成线程未及时收尾"
+
+        after = client.get(f"/api/project/{sid}/status", headers=headers)
+        assert after.status_code == 200
+        after_body = after.json()
+        after_items = (after_body["artifacts"].get("character_design") or {}).get("characters") or []
+        assert after_items and all(item.get("status") != "running" for item in after_items)
+        assert after_body["status"]["character_design"] == "completed"
+
+        cont = client.post(
+            f"/api/project/{sid}/continue",
+            json={"stage": "character_design"},
+            headers=headers,
+        )
+        assert cont.status_code == 200, cont.text
+        assert cont.json()["status"] == "ready"
+    finally:
+        if thread.is_alive():
+            workflow_engine.stop_session(sid)
+            thread.join(5)
+
+    assert not thread.is_alive()
+    assert errors and all("cancelled" in str(exc).lower() for exc in errors)
+
+
 def test_background_regeneration_takes_new_selection(monkeypatch):
     """Q8 正向：未手改时，后台显式重生成的新图应成为 selected（旧行为会保留 v1）。"""
     sid = _new_session()
