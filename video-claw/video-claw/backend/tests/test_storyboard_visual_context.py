@@ -350,6 +350,10 @@ def test_short_story_sentences_are_not_deleted():
     # 行首是已知角色名的不带引号说话行受保护；行首是其他标签的行以模型为准
     assert script_cleaning._non_content_allowed("老板：他转过身。", ["老板"]) is False
     assert script_cleaning._non_content_allowed("整体风格：温暖写实的插画风格。") is True
+    # 认不出任何角色时，带「标签：」的完整句子不交给模型删除（分不清说话人与说明标签）
+    assert script_cleaning._non_content_allowed("老板：他转过身。") is False
+    # 认得出角色、但行首标签不是角色名时，以模型为准
+    assert script_cleaning._non_content_allowed("老板：他转过身。", ["张阿姨"]) is True
     result = script_cleaning.clean_script("老板：他转过身。\n客户经理：“请问需要办理什么业务？”")
     applied = script_cleaning.apply_model_decisions(result, [
         {"line": 0, "kind": "non_content"}, {"line": 0, "kind": "scene_desc"},
@@ -377,14 +381,20 @@ BRACKET_LABEL_SCRIPT = "\n".join([
     "《康养小秘书》",
     "整体风格：温暖写实的插画风格。",
     "场景一 · 张阿姨的担忧（≤13秒）",
-    "【画面】家中客厅，张阿姨坐在沙发上刷手机。",
+    "【画面】家中客厅，张阿姨戴老花镜坐在沙发上，手指在手机屏幕上滑动，眉头越皱越紧，边看边喃喃自语。",
     "【台词】",
-    "张阿姨（喃喃自语）：“挑哪家好？”",
+    "张阿姨（喃喃自语）：“挑哪家好？看中了，钱又该怎么交？隔壁王阿姨交了十几万，机构说倒就倒，钱全打了水漂……”",
     "【配乐／音效】低沉钢琴单音，缓慢。",
     "【AI提示词】温暖写实动画风格，中景，慈祥的老年女性坐在沙发上。",
+    "【画面】养老机构办公室，小李一手拿手机、一手翻资料，桌上文件散乱，他揉着太阳穴，一脸茫然。",
+    "小李（翻着资料，扶额）：“支取床位费要什么、退押金又要什么？不同场景材料都不一样，我哪记得清……”",
     "【字幕】康养小秘书 ／ 某分行方案",
     "【过渡】视频结束，切到 PPT 首页。",
     "本脚本为配套演示视频，全片无解说旁白。",
+    "制作提示",
+    "1. 角色一致性：张阿姨、小李四个形象，建议用同一组参考图生成，避免每段长相不一致。",
+    "2. 画外台词可转字幕：若配音不便，可改为字幕＋音效呈现。",
+    "- 情绪曲线：音乐用同一旋律的低沉版与明亮版呼应。",
 ])
 
 
@@ -397,19 +407,41 @@ def test_bracket_labels_are_classified_without_the_model():
     assert not any(line.strip().startswith(("【AI提示词】", "【台词】")) for line in result.clean_lines)
     flagged = [
         pos for pos, line in enumerate(result.clean_lines)
-        if line.strip().startswith(("整体风格：", "场景一", "【过渡】", "本脚本为"))
+        if line.strip().startswith(("整体风格：", "场景一", "【过渡】", "本脚本为", "1. 角色一致性", "2. 画外台词", "- 情绪曲线"))
     ]
     applied = script_cleaning.apply_model_decisions(
         result, [{"line": pos, "kind": "non_content"} for pos in flagged], character_names=["张阿姨"],
     )
-    assert applied["removed"] == len(flagged) == 4
+    # 「制作提示」标题由规则清理；标题下的三条说明（含无序号的一条）以模型的判断为准
+    assert not any(line.strip() == "制作提示" for line in result.clean_lines)
+    assert applied["removed"] == len(flagged) == 7
     assert result.summary.get("model_rejected") == []
     assert [line for line in result.clean_lines if line.strip()] == [
-        "【画面】家中客厅，张阿姨坐在沙发上刷手机。",
-        "张阿姨（喃喃自语）：“挑哪家好？”",
+        "【画面】家中客厅，张阿姨戴老花镜坐在沙发上，手指在手机屏幕上滑动，眉头越皱越紧，边看边喃喃自语。",
+        "张阿姨（喃喃自语）：“挑哪家好？看中了，钱又该怎么交？隔壁王阿姨交了十几万，机构说倒就倒，钱全打了水漂……”",
         "【配乐／音效】低沉钢琴单音，缓慢。",
+        "【画面】养老机构办公室，小李一手拿手机、一手翻资料，桌上文件散乱，他揉着太阳穴，一脸茫然。",
+        "小李（翻着资料，扶额）：“支取床位费要什么、退押金又要什么？不同场景材料都不一样，我哪记得清……”",
         "【字幕】康养小秘书 ／ 某分行方案",
     ]
+
+
+def test_notes_section_ends_at_script_structure():
+    # 说明段到剧本结构（场景标题）为止：标题下的条目以模型为准，之后的剧情句仍受保护
+    result = script_cleaning.clean_script("\n".join([
+        "制作提示",
+        "- 背景音乐建议使用同一旋律的低沉版与明亮版。",
+        "场景二 · 小李的焦头烂额",
+        "小李坐在办公室里翻资料，一脸茫然。",
+    ]))
+    positions = [pos for pos, line in enumerate(result.clean_lines) if line.strip()]
+    assert [result.line_info[pos].get("notes_section") for pos in positions] == [True, None, None]
+    applied = script_cleaning.apply_model_decisions(result, [
+        {"line": positions[0], "kind": "non_content"},
+        {"line": positions[2], "kind": "non_content"},
+    ], character_names=["小李"])
+    assert applied["removed"] == 1
+    assert "小李坐在办公室里翻资料，一脸茫然。" in result.clean_lines
 
 
 def test_year_caption_is_not_a_shot_heading():

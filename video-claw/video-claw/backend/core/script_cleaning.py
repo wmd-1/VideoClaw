@@ -48,6 +48,17 @@ _BODY_LABEL_RE = re.compile(
 _GEN_PROMPT_RE = re.compile(
     r"^\s*[\[【]\s*(?:AI\s*提示词|生成提示词|绘图提示词|画面提示词|图像提示词|出图提示词)\s*[\]】]"
 )
+# 「制作提示」这类说明标题：它下面的内容是给制作方看的说明，不是剧本正文。
+_NOTES_HEADING_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:\*\*)?(?:制作提示|制作说明|制作备注|拍摄提示|拍摄建议|拍摄说明|导演提示|导演阐述"
+    r"|创作说明|创作阐述|注意事项|使用说明|温馨提示|宣发建议|后期建议)(?:\*\*)?\s*[:：]?\s*$"
+)
+# 说明段遇到剧本结构（集/幕/场标题、场景标题、括号标签、带引号的说话行）即结束。
+_NOTES_SECTION_END_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?(?:\*\*)?(?:第\s*[一二三四五六七八九十百\d]+\s*[集幕场]|场景\s*[一二三四五六七八九十\d]+"
+    r"|[【\[]|EP\s*\d|Scene\s*\d)"
+    r"|^[^：:，。！？\s]{1,12}[：:]\s*[“\"『「]"
+)
 _PRODUCTION_HINT_RE = re.compile(
     r"^\s*(?:(?:此处|这里)(?:生成|插入|省略|添加|留白)|(?:拍摄提醒|拍摄提示|导演提示|制作提示)\s*[:：])"
 )
@@ -501,6 +512,9 @@ def clean_script(raw_text: str) -> CleaningResult:
         if _BODY_LABEL_RE.match(judge):
             result.removed(line_no, stripped, "label", "正文标签")
             continue
+        if _NOTES_HEADING_RE.match(judge):
+            result.removed(line_no, stripped, "hint", "说明标题（其下内容为制作说明）")
+            continue
         if _GEN_PROMPT_RE.match(judge):
             result.removed(line_no, stripped, "hint", "画面生成提示，不是剧本正文")
             continue
@@ -590,6 +604,20 @@ def clean_script(raw_text: str) -> CleaningResult:
         # 其余正文：台词/动作由下游标注决定。
         result.keep(stripped, {"kind": "text"}, source_lines=(line_no,))
 
+    # 「制作提示」这类说明标题下面的内容是制作说明：记在行信息上，是否删除交给模型判断。
+    notes_active = False
+    for raw_no, raw_line in enumerate(lines):
+        judge = _judge(raw_line)
+        if not judge:
+            continue
+        if notes_active and _NOTES_SECTION_END_RE.match(judge):
+            notes_active = False
+        if _NOTES_HEADING_RE.match(judge):
+            notes_active = True
+            continue
+        if notes_active and raw_no in result.line_map:
+            result.line_info.setdefault(result.line_map[raw_no], {})["notes_section"] = True
+
     if end_cards:
         result.meta["end_card"] = "\n".join(end_cards)
     if not result.clean_lines:
@@ -612,6 +640,16 @@ _OVERLAY_MODEL_KINDS = {"caption", "ui_text"}
 _NOTE_LINE_RE = re.compile(
     r"^\s*(?:\*\*)?(?:注|备注|说明|提示|提醒|建议|总结|以上|以下|希望|如需|如果需要|这个剧本|本剧本|本脚本|本片|本视频|本短片"
     r"|温馨提示|导演|拍摄|仅供|谢谢|感谢|版权|未经|禁止|转载)"
+)
+# 说明性标签：认不出任何角色时，只放行这些标签，其余「标签：完整句子」不交给模型删除。
+_META_NOTE_LABEL_RE = re.compile(
+    r"^\s*(?:\*\*)?(?:"
+    r"[^：:，。！？\s（()]{0,10}(?:单位|部门|公司|银行|分行|支行|中心|团队|小组|(?:项目|剧情|故事|创作|活动)背景"
+    r"|风格|声音设计|简介|概述|大纲|提纲)"
+    r"|出品方?|片名|产品|风格|基调|类型|主线|主题|版本|作者|来源|声明|版权|配音|配乐"
+    r"|服装|化妆|道具|统筹|监制|编剧|导演|摄像|剪辑|时长|总时长|视频时长|受众|目标|要求|规格"
+    r"|说明|备注|注|提示|提醒|建议|总结|标题|演员表|制作|发行"
+    r")(?:\*\*)?\s*[:：]"
 )
 # 行首带标签：括号标签（如「【AI提示词】」「【过渡】」）或「标签：」写法（如「整体风格：」）。
 _LABELLED_RE = re.compile(
@@ -664,18 +702,25 @@ def _is_spoken_line(text: str, character_names: Iterable[Any] = ()) -> bool:
     return bool(_SPOKEN_LINE_RE.match(value)) or _is_character_label(_labelled_sentence(value), character_names)
 
 
-def _non_content_allowed(text: str, character_names: Iterable[Any] = ()) -> bool:
+def _non_content_allowed(text: str, character_names: Iterable[Any] = (), notes_section: bool = False) -> bool:
     """模型判为非正文的行能否删除。
 
     剧情内容的判断以行首标签和说话人为准：
     - 带剧情标签的行（画面、台词、旁白、字幕、音效等）、带引号的说话行、行首是已知角色名的说话行，
       不交给模型删除；
+    - 「制作提示」这类说明标题下面的行是制作说明，以模型的判断为准；
+    - 认不出任何角色时，带「标签：」的完整句子不交给模型删除（分不清说话人与说明标签）；
     - 没有任何行首标签、以句号等标点结尾的完整句子，默认是剧情内容（动作、画面描述），不交给模型删除；
     - 带其他标签的行（如「【AI提示词】」「【过渡】」「整体风格：」「协助单位：」）和没有句读的短行，
       以模型的判断为准。
     """
     value = str(text or "")
     if _STORY_LABEL_RE.match(value) or _is_spoken_line(value, character_names):
+        return False
+    if notes_section:
+        return True
+    if not character_names and _labelled_sentence(value) \
+            and not (_META_NOTE_LABEL_RE.match(value) or _NOTE_LINE_RE.match(value)):
         return False
     if _LABELLED_RE.match(value) or not _SENTENCE_END_RE.search(value.rstrip()):
         return True
@@ -787,7 +832,7 @@ def apply_model_decisions(result: CleaningResult, decisions: Iterable[dict], cha
             if locked_kind or info.get("timecode") is not None:
                 rejected.append({"line": position, "reason": "locked_or_timecode"})
                 continue
-            if not _non_content_allowed(line, character_names):
+            if not _non_content_allowed(line, character_names, notes_section=bool(info.get("notes_section"))):
                 # 带剧情标签的行、以句号等结尾的完整句子是剧情内容，模型误判时保留。
                 rejected.append({"line": position, "reason": "non_content_not_allowed"})
                 continue
@@ -800,7 +845,7 @@ def apply_model_decisions(result: CleaningResult, decisions: Iterable[dict], cha
         if kind == "scene_desc":
             # 画面描述行（此时镜头里应该出现什么）：与相邻的台词或旁白同时呈现，不单独计时。
             if (spoken or action) and not _covers_line(line, spoken, action):
-                rejected.append({"line": position, "reason": "fragment_mismatch"})
+                rejected.append({"line": position, "reason": "fragment_mismatch", "kind": kind})
                 continue
             if not locked_kind:
                 info["kind"] = "scene_desc"
@@ -810,7 +855,7 @@ def apply_model_decisions(result: CleaningResult, decisions: Iterable[dict], cha
             accepted.append(item)
             continue
         if not _covers_line(line, spoken, action):
-            rejected.append({"line": position, "reason": "fragment_mismatch"})
+            rejected.append({"line": position, "reason": "fragment_mismatch", "kind": kind})
             continue
         if not locked_kind:
             info["kind"] = "caption" if kind in _OVERLAY_MODEL_KINDS else kind
