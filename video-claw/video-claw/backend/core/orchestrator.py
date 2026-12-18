@@ -2479,6 +2479,9 @@ class WorkflowEngine:
             active_runs = list(self._active_runs.get(session_id) or ())
         for run in active_runs:
             run.stop_event.set()
+        # 后台单条重生成不置阶段 running，但仍可能在覆盖层登记 running 条目；
+        # 停止时同样必须清掉这些阶段的展示层，否则只读快照会持续返回运行中条目。
+        active_stages = {run.stage.value for run in active_runs}
 
         stopped_stages: List[str] = []
 
@@ -2509,7 +2512,7 @@ class WorkflowEngine:
         except KeyError:
             pass
         # 运行中展示层随停止一并清除：否则读模型仍会回吐 running 条目与运行中文案
-        for stage_value in stopped_stages:
+        for stage_value in set(stopped_stages) | active_stages:
             self._clear_overlay(session_id, stage_value)
         with self._state_lock:
             self._errors.pop(session_id, None)
@@ -3611,6 +3614,11 @@ class WorkflowEngine:
             except Exception:
                 logger.warning("staging release failed: %s", staged, exc_info=True)
 
+    @staticmethod
+    def _run_stop_requested(run: "_StageRun") -> bool:
+        """执行级停止令牌：停止置位后永不复位，避免后续新请求复位会话级事件干扰旧执行。"""
+        return run.stop_event.is_set()
+
     def _on_progress(self, run: "_StageRun", progress_callback: Optional[Callable],
                      phase: str, step: str, percent: float, data: Optional[dict]) -> None:
         """Agent 进度回调：进度/预览只进覆盖层；条目终态先发布+提交，再以 public_path 转发。"""
@@ -3623,20 +3631,25 @@ class WorkflowEngine:
         progress = {"phase": phase, "step": step, "message": message, "percent": safe_percent, "updated_at": time.time()}
         # 执行级停止门：停止后不再登记/转发运行中进度与运行中条目（终态仍提交，不丢结果），
         # 否则下一次进度上报会把“已停止”文案改回运行中。
-        stopped = run.stop_event.is_set()
-        overlay = self._overlay(sid, stage_key)
-        with self._state_lock:
-            if not stopped:
-                overlay["progress"] = progress
-            # 运行中覆盖层的基线：本轮执行开始时的已提交快照，预览与条目事件共用（design D2）。
-            # 只在本阶段覆盖层首次触达时登记：每份预览重取基线会让"上一次预览之后的用户写入"
-            # 因与基线相等而被判为"无变化"，遮蔽会重新出现。
-            # 字段基线走 `_stage_baseline(run)`（同一执行内只算一次并缓存在 run 上），与后台重生成
-            # 事件合入共用同一份，不重复计算。
-            if overlay.get("base") is None:
-                base = copy.deepcopy(run.start_artifacts.get(stage_key))
-                overlay["base"] = base if isinstance(base, dict) else {}
-                overlay["baseline_fields"] = self._stage_baseline(run)
+        # 必须与 stop_session 清覆盖层在同一把锁内复核令牌，避免“停止前读到未停止、
+        # 停止清空后又写入覆盖层”的竞态把运行中条目复活。
+        stopped = self._run_stop_requested(run)
+        overlay = None
+        if not stopped:
+            with self._state_lock:
+                stopped = self._run_stop_requested(run)
+                if not stopped:
+                    overlay = self._overlay(sid, stage_key)
+                    overlay["progress"] = progress
+                    # 运行中覆盖层的基线：本轮执行开始时的已提交快照，预览与条目事件共用（design D2）。
+                    # 只在本阶段覆盖层首次触达时登记：每份预览重取基线会让"上一次预览之后的用户写入"
+                    # 因与基线相等而被判为"无变化"，遮蔽会重新出现。
+                    # 字段基线走 `_stage_baseline(run)`（同一执行内只算一次并缓存在 run 上），
+                    # 与后台重生成事件合入共用同一份，不重复计算。
+                    if overlay.get("base") is None:
+                        base = copy.deepcopy(run.start_artifacts.get(stage_key))
+                        overlay["base"] = base if isinstance(base, dict) else {}
+                        overlay["baseline_fields"] = self._stage_baseline(run)
 
         forwarded = data
         if isinstance(data, dict) and run.publisher is not None:
@@ -3646,27 +3659,40 @@ class WorkflowEngine:
                 if not stopped:
                     # 预览也属于“运行中展示层”：停止后不得重建 overlay，也不得再写工作层
                     with self._state_lock:
-                        overlay["preview"] = workflow_store.strip_internal(preview)
-                    forwarded["assets_preview"] = preview
-                    if data.get("persist"):
-                        try:
-                            self._persist_partial(run, data["assets_preview"])
-                        except Exception:
-                            logger.warning("partial artifact persist failed: %s/%s", sid, stage_key, exc_info=True)
+                        stopped = self._run_stop_requested(run)
+                        if not stopped:
+                            overlay = self._overlay(sid, stage_key)
+                            overlay["preview"] = workflow_store.strip_internal(preview)
+                    if not stopped:
+                        forwarded["assets_preview"] = preview
+                        if data.get("persist"):
+                            try:
+                                self._persist_partial(run, data["assets_preview"])
+                            except Exception:
+                                logger.warning("partial artifact persist failed: %s/%s", sid, stage_key, exc_info=True)
             asset = data.get("asset_complete")
             if isinstance(asset, dict):
+                stopped = stopped or self._run_stop_requested(run)
                 if asset.get("status") in ("done", "failed"):
-                    try:
-                        mapped = self._commit_item_event(run, asset)
-                    except Exception:
-                        logger.warning("item event commit failed: %s/%s/%s", sid, stage_key, asset.get("id"), exc_info=True)
+                    if run.background and stopped:
+                        # 已停止的后台单条重生成：迟到终态不得直接合入产物并重算阶段状态
                         mapped = workflow_store.map_item_media(stage_key, copy.deepcopy(asset), run.publisher.display)
+                    else:
+                        try:
+                            mapped = self._commit_item_event(run, asset)
+                        except Exception:
+                            logger.warning("item event commit failed: %s/%s/%s", sid, stage_key, asset.get("id"), exc_info=True)
+                            mapped = workflow_store.map_item_media(stage_key, copy.deepcopy(asset), run.publisher.display)
                 else:
                     mapped = workflow_store.map_item_media(stage_key, copy.deepcopy(asset), run.publisher.display)
                 if not stopped:
                     with self._state_lock:
-                        overlay["items"][(str(mapped.get("type")), str(mapped.get("id")))] = mapped
-                    forwarded["asset_complete"] = mapped
+                        if not self._run_stop_requested(run):
+                            overlay = self._overlay(sid, stage_key)
+                            overlay["items"][(str(mapped.get("type")), str(mapped.get("id")))] = mapped
+                            forwarded["asset_complete"] = mapped
+                        else:
+                            stopped = True
         if progress_callback and not stopped:
             progress_callback(phase, step, percent, forwarded)
 
@@ -3674,7 +3700,7 @@ class WorkflowEngine:
         """已完成的部分产物（如分镜逐集）写工作层，重启后可续；不伪造 completed。"""
         if not isinstance(preview, dict):
             return
-        if run.stop_event.is_set():
+        if self._run_stop_requested(run):
             # 停止后不得再用运行中预览写工作层（与展示层同一道门）
             return
         if not self._owns_current_execution(run):
@@ -3687,6 +3713,8 @@ class WorkflowEngine:
         payload = workflow_store.strip_internal(copy.deepcopy(preview))
         with run.lock:
             def apply(after: WorkflowState) -> Any:
+                if self._run_stop_requested(run):
+                    return _NO_COMMIT
                 if after.artifacts.get(run.stage.value) == payload:
                     return _NO_COMMIT
                 after.artifacts[run.stage.value] = payload

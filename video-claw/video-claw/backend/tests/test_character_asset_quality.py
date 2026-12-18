@@ -7,6 +7,10 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
+
+import pytest
 
 from core.agents.character_agent import CharacterDesignerAgent
 from core.asset_quality import asset_status
@@ -207,6 +211,86 @@ def test_generate_one_disabled_evaluation_skips_vlm_and_versions(monkeypatch, tm
     assert path == str(target)
     assert eval_result == {"evaluated": False, "eval_status": "disabled"}
     assert "score" not in eval_result
+
+
+def test_generate_one_cancel_after_blocking_generation_propagates(monkeypatch, tmp_path):
+    """阻塞生图返回时已停止：不得继续保存/评估/当成普通失败吞掉取消。"""
+    agent = CharacterDesignerAgent()
+    cancelled = threading.Event()
+    agent.set_cancellation_check(cancelled.is_set)
+    target = tmp_path / "c1.png"
+
+    def fake_generate(*args, **kwargs):
+        cancelled.set()
+        target.write_bytes(b"img")
+        return [str(target)], "prompt", None
+
+    monkeypatch.setattr(agent, "_next_version_path", lambda sid, atype, aid: str(target))
+    monkeypatch.setattr(agent, "_generate_image_with_doctor", fake_generate)
+    monkeypatch.setattr(
+        agent, "_evaluate_with_vlm",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("取消后不得再调用 VLM")),
+    )
+
+    with pytest.raises(RuntimeError, match="cancelled by user"):
+        agent._generate_one(
+            object(), "c1", "小陈", "描述", "characters", "anime", "", "", "t2i", "vlm", "sid"
+        )
+
+
+def test_process_regen_cancel_does_not_wait_for_blocked_worker(monkeypatch):
+    """后台单条重生成取消时立即返回，不等待阻塞中的生图线程。"""
+    import models.config_model as config_model
+    import models.image_client as image_client
+
+    class FakeImageClient:
+        def __init__(self, **kwargs):
+            pass
+
+    monkeypatch.setattr(image_client, "ImageClient", FakeImageClient)
+    monkeypatch.setattr(config_model, "get_max_concurrency", lambda model, enabled: 1)
+
+    agent = CharacterDesignerAgent()
+    started = threading.Event()
+    release = threading.Event()
+    cancelled = threading.Event()
+    agent.set_cancellation_check(cancelled.is_set)
+    monkeypatch.setattr(agent, "_session_meta", lambda input_data: {})
+    monkeypatch.setattr(agent, "_session_artifact", lambda input_data, key: {
+        "characters": [{"id": "c1", "name": "小陈", "description": "描述"}],
+        "settings": [],
+    })
+    monkeypatch.setattr(agent, "_report_progress", lambda *a, **k: None)
+    monkeypatch.setattr(agent, "_list_versions", lambda *a: [])
+
+    def blocking_generate(*args, **kwargs):
+        started.set()
+        release.wait(5)
+        return ("c1", None, {}, None)
+
+    monkeypatch.setattr(agent, "_generate_one", blocking_generate)
+
+    async def scenario():
+        task = asyncio.create_task(agent.process(
+            {
+                "session_id": "sid", "style": "anime", "image_t2i_model": "t2i", "vlm_model": "vlm",
+                "characters": {"c1": {"name": "小陈", "description": "描述"}},
+                "settings": {},
+            },
+            intervention={"regenerate_characters": ["c1"]},
+        ))
+        assert await asyncio.to_thread(started.wait, 5), "生图任务未启动"
+        begin = time.monotonic()
+        cancelled.set()
+        with pytest.raises(RuntimeError, match="cancelled by user"):
+            await task
+        return time.monotonic() - begin
+
+    try:
+        elapsed = asyncio.run(scenario())
+        assert elapsed < 2.0, f"取消被阻塞线程拖住：{elapsed:.2f}s"
+    finally:
+        release.set()
 
 
 def test_generate_one_disabled_evaluation_keeps_doctor_retry(monkeypatch, tmp_path):

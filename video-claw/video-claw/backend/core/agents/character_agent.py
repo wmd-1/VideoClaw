@@ -12,7 +12,7 @@ import json
 import logging
 import os
 import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Any, Dict, List, Optional
 
 from core import script_revision
@@ -219,15 +219,39 @@ class CharacterDesignerAgent(AgentInterface):
 
     # ─── 图片生成 ───
 
+    def _shutdown_executor(self, executor: ThreadPoolExecutor, futs: dict) -> None:
+        """取消时立即收尾：取消未开始任务，且不等待阻塞中的生图线程返回。"""
+        if self._is_cancelled():
+            for fut in list(futs):
+                fut.cancel()
+            executor.shutdown(wait=False, cancel_futures=True)
+        else:
+            executor.shutdown(wait=True)
+
+    def _iter_completed(self, futs: dict):
+        """等待线程任务时持续观察取消：停止不依赖阻塞中的生图调用返回。"""
+        pending = set(futs)
+        while pending:
+            self._check_cancel()
+            done, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+            for fut in done:
+                self._check_cancel()
+                yield fut
+        self._check_cancel()
+
     def _generate_image_with_doctor(self, img_client, *, prompt: str, model: str,
                                     llm_model: str, context: dict, **kwargs) -> tuple:
         """Generate once; if prompt-related failure is diagnosed, rewrite and retry once."""
+        self._check_cancel()
         try:
             paths = img_client.generate_image(prompt=prompt, model=model, **kwargs)
+            self._check_cancel()
             if not paths:
                 raise RuntimeError("Image generation returned no output")
             return paths, prompt, None
         except Exception as exc:
+            # 停止后不再进入 Doctor 改写或补一次生图，让取消立即向上传播
+            self._check_cancel()
             from .doctor_agent import DoctorAgent
 
             doctor = DoctorAgent(llm_model=llm_model)
@@ -238,6 +262,7 @@ class CharacterDesignerAgent(AgentInterface):
                 error=str(exc),
                 context=context,
             )
+            self._check_cancel()
             if not rewrite:
                 logger.info("Doctor skipped character prompt rewrite: %s", escape_log_text(diagnosis.get("reason"), 300))
                 raise
@@ -245,6 +270,7 @@ class CharacterDesignerAgent(AgentInterface):
             logger.info("Doctor rewrote character prompt: reason_type=%s reason=%s",
                         diagnosis.get("reason_type"), escape_log_text(diagnosis.get("reason"), 300))
             paths = img_client.generate_image(prompt=rewrite, model=model, **kwargs)
+            self._check_cancel()
             if not paths:
                 raise RuntimeError("Image generation returned no output after doctor rewrite")
             return paths, rewrite, rewrite_result
@@ -339,6 +365,7 @@ class CharacterDesignerAgent(AgentInterface):
         """生成全片复用的 H3 角色外观/音色卡；失败时返回空，不阻塞生图。"""
         if not str(llm_model or "").strip() or not chars_desc:
             return {}
+        self._check_cancel()
         payload = []
         for asset_id, info in chars_desc.items():
             if not isinstance(info, dict):
@@ -367,9 +394,11 @@ class CharacterDesignerAgent(AgentInterface):
             raw = await asyncio.to_thread(
                 LLM().query, prompt, model=llm_model, safe_content=False,
             )
+            self._check_cancel()
             parsed = self._extract_json_object(raw)
             return parsed if isinstance(parsed, dict) else {}
         except Exception as exc:  # noqa: BLE001 - 角色卡是增强项，不阻塞主流程
+            self._check_cancel()
             logger.warning("角色 H3 一致性描述生成失败，回退原始描述: %s", exc)
             return {}
 
@@ -444,6 +473,8 @@ class CharacterDesignerAgent(AgentInterface):
                     },
                     session_id=str(sid), save_dir=save_dir, video_ratio=video_ratio, resolution=resolution,
                 )
+                # 阻塞生图返回后先过取消门：停止已生效时不再落盘/评估/上报
+                self._check_cancel()
 
                 gen = paths[0]
                 if gen != save_path:
@@ -458,6 +489,7 @@ class CharacterDesignerAgent(AgentInterface):
                 eval_result = self._evaluate_with_vlm(
                     save_path, desc, asset_type, vlm_model, species=species, asset_kind=asset_kind,
                 )
+                self._check_cancel()
 
                 # 评估服务不可用（调用失败/输出不可解析）：保留本次图片并停止重试，
                 # 不把评估故障变成额外的生图费用（WF-11）。
@@ -499,6 +531,8 @@ class CharacterDesignerAgent(AgentInterface):
                     self._report_progress("角色设计", f"重新生成中 ({iteration + 2}/{max_iterations}): {name}", 0)
 
             except Exception as e:
+                # 取消优先于普通失败：不得把停止/抢占吞成条目失败后继续重试
+                self._check_cancel()
                 last_error = e
                 logger.error(f"Asset gen failed for {asset_type} {name}({asset_id}): {e}")
                 from models.custom_common import classify_model_unavailable
@@ -509,6 +543,7 @@ class CharacterDesignerAgent(AgentInterface):
                     break
 
         # 达到最大迭代次数，尝试使用 VLM 选择最佳图片
+        self._check_cancel()
         logger.warning(f"[{asset_type}] {name} reached max iterations ({max_iterations}), trying VLM selection")
 
         # 收集本次生成过的本地版本（历史版本未物化，不参与 VLM 挑选）
@@ -518,11 +553,13 @@ class CharacterDesignerAgent(AgentInterface):
             best_path, best_eval = self._select_best_with_vlm(
                 all_versions, name, desc, asset_type, species, vlm_model
             )
+            self._check_cancel()
             if best_path:
                 logger.info(f"[{asset_type}] {name} VLM selected best version: {best_path}")
                 return asset_id, best_path, best_eval, best_eval.get("rewrite_result") if isinstance(best_eval, dict) else None
 
         # 没有多个版本或 VLM 选择失败，返回最后一次结果
+        self._check_cancel()
         # 失败标记：模型级错误（鉴权/模型不存在/连接失败等）→ error_type=model_unavailable，供前端弹窗与排障
         failure_marker = None
         if last_error is not None:
@@ -564,6 +601,7 @@ class CharacterDesignerAgent(AgentInterface):
                            vlm_model: str = "qwen3.5-plus", species: str = "",
                            asset_kind: str = "") -> dict:
         """使用 VLM 评估生成的图片"""
+        self._check_cancel()
         try:
             from models.vlm_client import VLM
             vlm = VLM()
@@ -577,6 +615,7 @@ class CharacterDesignerAgent(AgentInterface):
                 image_paths=[image_path],
                 model=vlm_model
             )
+            self._check_cancel()
 
             # 解析结果
             if result and isinstance(result, list):
@@ -609,6 +648,7 @@ class CharacterDesignerAgent(AgentInterface):
             }
 
         except Exception as e:
+            self._check_cancel()
             logger.warning(f"VLM evaluation failed: {e}")
             return {
                 "evaluated": False,
@@ -623,6 +663,7 @@ class CharacterDesignerAgent(AgentInterface):
 
         from models.vlm_client import VLM
 
+        self._check_cancel()
         if not image_paths:
             return None, None
 
@@ -649,6 +690,7 @@ class CharacterDesignerAgent(AgentInterface):
                 )
 
             result = vlm.query(select_prompt, image_paths=image_paths, model=vlm_model)
+            self._check_cancel()
             logger.info(f"[{asset_type}] {name} VLM selection result: {escape_log_text(result, 500)}")
 
             # 解析 JSON 结果
@@ -698,6 +740,7 @@ class CharacterDesignerAgent(AgentInterface):
                 logger.warning(f"[{asset_type}] {name} Invalid best_index: {escape_log_text(best_index, 32)}, available images: {len(image_paths)}")
 
         except Exception as e:
+            self._check_cancel()
             logger.warning(f"VLM selection failed: {e}")
 
         return None, None
@@ -888,9 +931,11 @@ class CharacterDesignerAgent(AgentInterface):
                 def regen_run():
                     total = len(tasks)
                     done = 0
-                    with ThreadPoolExecutor(max_workers=concurrency) as executor:
-                        futs = {}
+                    executor = ThreadPoolExecutor(max_workers=concurrency)
+                    futs = {}
+                    try:
                         for atype, aid, name, desc, species, kind in tasks:
+                            self._check_cancel()
                             existing_versions = self._list_versions(sid, atype, aid)
                             self._report_progress("角色设计", f"正在生成: {name}", 10, data={
                                 "asset_complete": {
@@ -906,9 +951,10 @@ class CharacterDesignerAgent(AgentInterface):
                                 vlm_eval_enabled=vlm_eval_enabled,
                             )
                             futs[fut] = (atype, aid, name)
-                        for fut in as_completed(futs):
+                        for fut in self._iter_completed(futs):
                             atype, aid, fname = futs[fut]
                             _, result_path, eval_result, rewrite_result = fut.result()
+                            self._check_cancel()
                             done += 1
                             pct = 10 + int(85 * done / max(total, 1))
                             if rewrite_result:
@@ -946,8 +992,11 @@ class CharacterDesignerAgent(AgentInterface):
                                 self._report_progress("角色设计", f"失败: {fname}", pct, data={
                                     "asset_complete": asset_complete
                                 })
+                    finally:
+                        self._shutdown_executor(executor, futs)
 
                 await asyncio.to_thread(regen_run)
+                self._check_cancel()
 
             if update_descriptions:
                 self._apply_character_sheets(
@@ -1038,9 +1087,11 @@ class CharacterDesignerAgent(AgentInterface):
             total = len(all_tasks)
             done = 0
 
-            with ThreadPoolExecutor(max_workers=concurrency) as executor:
-                futs = {}
+            executor = ThreadPoolExecutor(max_workers=concurrency)
+            futs = {}
+            try:
                 for atype, aid, name, desc, species, kind in all_tasks:
+                    self._check_cancel()
                     existing_versions = self._list_versions(sid, atype, aid)
                     self._report_progress("角色设计", f"正在生成: {name}", 10, data={
                         "asset_complete": {
@@ -1057,9 +1108,10 @@ class CharacterDesignerAgent(AgentInterface):
                     )
                     futs[fut] = (atype, aid, name)
 
-                for fut in as_completed(futs):
+                for fut in self._iter_completed(futs):
                     atype, aid, fname = futs[fut]
                     _, result_path, failure_info, rewrite_result = fut.result()
+                    self._check_cancel()
                     done += 1
                     pct = 10 + int(85 * done / max(total, 1))
                     if rewrite_result:
@@ -1097,13 +1149,26 @@ class CharacterDesignerAgent(AgentInterface):
                         self._report_progress("角色设计", f"失败: {fname}", pct, data={
                             "asset_complete": asset_complete
                         })
+            finally:
+                self._shutdown_executor(executor, futs)
 
             self._report_progress("角色设计", "完成", 100)
 
         try:
             await asyncio.to_thread(run)
-        finally:
-            self._apply_character_sheets(chars_desc, await sheet_task)
+        except BaseException:
+            sheet_task.cancel()
+            await asyncio.gather(sheet_task, return_exceptions=True)
+            raise
+        try:
+            self._check_cancel()
+            sheet_payload = await sheet_task
+            self._check_cancel()
+        except BaseException:
+            sheet_task.cancel()
+            await asyncio.gather(sheet_task, return_exceptions=True)
+            raise
+        self._apply_character_sheets(chars_desc, sheet_payload)
 
         return self._build_payload(
             sid, chars_desc, sets_desc,

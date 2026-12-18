@@ -156,8 +156,11 @@ class AgentInterface(ABC):
                 task.cancel()
         return task.result()
 
+    def _is_cancelled(self) -> bool:
+        return bool(self.cancellation_check and self.cancellation_check())
+
     def _check_cancel(self):
-        if self.cancellation_check and self.cancellation_check():
+        if self._is_cancelled():
             raise RuntimeError(f"Agent [{self.name}] cancelled by user")
 
     def _require_input(self, input_data: Dict, key: str) -> str:

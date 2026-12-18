@@ -113,6 +113,73 @@ def test_stop_clears_running_overlay_entries():
     assert view["stage_progress"]["prompt_rewrite"]["message"] == "已停止"
 
 
+def test_stop_clears_background_regeneration_running_overlay():
+    """后台单条重生成不置阶段 running，停止仍必须清除其覆盖层中的 running 条目。"""
+    _new_session()
+    _set_status(SID, character_design="waiting")
+    run = _make_run(
+        SID, stage=WorkflowStage.CHARACTER_DESIGN, execution_id="exec-bg-stop", background=True,
+    )
+    workflow_engine._register_run(run)
+    try:
+        overlay = workflow_engine._overlay(SID, "character_design")
+        overlay["progress"] = {"message": "角色设计: 正在生成: c1", "percent": 10}
+        overlay["items"][("characters", "c1")] = {
+            "type": "characters", "id": "c1", "status": "running", "versions": [],
+        }
+        before = workflow_engine._view_dict(workflow_engine.get_state(SID), annotate=False)
+        before_items = (before["artifacts"].get("character_design") or {}).get("characters") or []
+        assert any(item.get("status") == "running" for item in before_items)
+
+        workflow_engine.stop_session(SID)
+
+        assert run.stop_event.is_set()
+        state = workflow_engine.get_state(SID)
+        assert state.status["character_design"] == "waiting"
+        view = workflow_engine._view_dict(state, annotate=False)
+        items = (view["artifacts"].get("character_design") or {}).get("characters") or []
+        assert all(item.get("status") != "running" for item in items)
+        assert "character_design" not in (workflow_engine._overlays.get(SID) or {})
+
+        # 停止后在途执行迟到的进度事件不得重建覆盖层
+        workflow_engine._on_progress(run, None, "角色设计", "正在生成: c1", 20, None)
+        assert "character_design" not in (workflow_engine._overlays.get(SID) or {})
+    finally:
+        workflow_engine._unregister_run(run)
+
+
+def test_stopped_background_regeneration_ignores_late_done_event(monkeypatch):
+    """已停止的后台单条重生成：迟到 done 事件不得提交产物或重算阶段状态。"""
+    from types import SimpleNamespace
+
+    _new_session()
+    _set_status(SID, character_design="waiting")
+    run = _make_run(
+        SID, stage=WorkflowStage.CHARACTER_DESIGN, execution_id="exec-bg-late", background=True,
+    )
+    run.stop_event.set()
+    run.publisher = SimpleNamespace(display=lambda value: value)
+    committed = []
+    forwarded = []
+    monkeypatch.setattr(
+        workflow_engine, "_commit_item_event",
+        lambda current_run, asset: committed.append((current_run, asset)) or asset,
+    )
+
+    workflow_engine._on_progress(
+        run, lambda *args: forwarded.append(args), "角色设计", "完成: c1", 100,
+        {"asset_complete": {
+            "type": "characters", "id": "c1", "status": "done",
+            "selected": "/tmp/new.png", "versions": ["/tmp/new.png"],
+        }},
+    )
+
+    assert committed == []
+    assert forwarded == []
+    assert "character_design" not in (workflow_engine._overlays.get(SID) or {})
+    assert workflow_engine.get_state(SID).status["character_design"] == "waiting"
+
+
 def test_stop_sets_execution_level_token_and_survives_request_reset():
     _new_session()
     run = _make_run(SID, execution_id="exec-live")
