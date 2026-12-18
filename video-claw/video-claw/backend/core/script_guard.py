@@ -38,7 +38,27 @@ def meaningful_artifact(
     if not isinstance(artifact, dict):
         return False
     if stage_key == "character_design":
-        return _nonempty_list(artifact.get("characters")) or _nonempty_list(artifact.get("settings"))
+        # 种子化/剧本同步生成的 pending 占位条目（无 selected/versions 且 status=pending）
+        # 不是下游真实进展；仅按下游执行记录或当前停点判断锁，避免未进入角色阶段就锁剧本。
+        items = [
+            item
+            for key in ("characters", "settings")
+            for item in (artifact.get(key) or [])
+            if isinstance(item, dict)
+        ]
+        for item in items:
+            status_value = item.get("status")
+            # 种子/重建占位：带 status 字段且为 pending/空值，无 selected、无 versions。
+            # 旧会话条目若完全没有 status 字段仍按既有口径视为有意义产物，避免过度放宽。
+            is_placeholder = (
+                "status" in item
+                and str(status_value or "").strip().lower() in ("", "pending")
+                and not str(item.get("selected") or "").strip()
+                and not item.get("versions")
+            )
+            if not is_placeholder:
+                return True
+        return False
     if stage_key == "storyboard":
         return any(
             isinstance(episode, dict) and _nonempty_list(episode.get("segments"))

@@ -2055,7 +2055,11 @@ class WorkflowEngine:
         """
         stage_key = WorkflowStage.CHARACTER_DESIGN.value
         artifact = state.artifacts.get(stage_key)
-        if not isinstance(artifact, dict):
+        # 空壳/空列表产物不算“已存在阶段 2 产物”：重生成脚本会为下游写 {} 占位，
+        # 角色阶段尚未进入时脚本编辑不得据此播种并触发 script_locked。
+        if not isinstance(artifact, dict) or not (
+            artifact.get("characters") or artifact.get("settings")
+        ):
             return False
         script_art = state.artifacts.get(WorkflowStage.SCRIPT_GENERATION.value)
         if not isinstance(script_art, dict):

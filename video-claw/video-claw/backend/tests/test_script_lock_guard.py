@@ -80,6 +80,30 @@ def _headers():
     [
         ("character_design", {"characters": [], "settings": []}, "first_frame", False),
         ("character_design", {"characters": [{"id": "c1"}]}, "first_frame", True),
+        (
+            "character_design",
+            {"characters": [{"id": "c1", "selected": "", "versions": [], "status": "pending"}], "settings": []},
+            "first_frame",
+            False,
+        ),
+        (
+            "character_design",
+            {"characters": [{"id": "c1", "selected": "", "versions": [], "status": ""}], "settings": []},
+            "first_frame",
+            False,
+        ),
+        (
+            "character_design",
+            {"characters": [{"id": "c1", "selected": "", "versions": [], "status": None}], "settings": []},
+            "first_frame",
+            False,
+        ),
+        (
+            "character_design",
+            {"characters": [{"id": "c1", "selected": "portrait.png", "versions": ["portrait.png"], "status": "done"}], "settings": []},
+            "first_frame",
+            True,
+        ),
         ("storyboard", {"episodes": [{"episode_number": 1, "segments": []}]}, "first_frame", False),
         ("storyboard", {"episodes": [{"episode_number": 1, "segments": [{"segment_id": "s1"}]}]}, "first_frame", True),
         ("reference_generation", {"scenes": [], "skip": build_reference_skip()}, "reference", True),
@@ -145,6 +169,30 @@ def test_cast_reparse_ready_matrix_and_accepted_residue():
     for record, expected in cases:
         state.meta["_cast_reparse"] = record
         assert script_guard.cast_reparse_ready(state) is expected
+
+
+def test_script_patch_does_not_lock_when_downstream_only_empty_or_seeded_placeholder():
+    """未进入角色阶段：重生成留下的空下游产物 + 剧本删场景不得触发锁定。"""
+    sid = _session()
+    _mutate(sid, lambda state: state.artifacts.__setitem__("character_design", {}))
+    result = workflow_engine.update_artifact(sid, "script_generation", {"settings": []})
+    assert result["artifact"]["settings"] == []
+    state = workflow_engine.get_state(sid)
+    assert not state.artifacts.get("character_design")
+    assert workflow_engine.get_status_snapshot(sid)["script_locked"] is False
+
+    # 历史脏数据：种子化/同步留下的纯 pending 占位条目也不得锁剧本
+    _mutate(sid, lambda after: after.artifacts.__setitem__("character_design", {
+        "characters": [
+            {"id": "char_a", "name": "甲", "description": "", "selected": "", "versions": [], "status": "pending"},
+        ],
+        "settings": [],
+    }))
+    assert workflow_engine.get_status_snapshot(sid)["script_locked"] is False
+    patched = workflow_engine.update_artifact(sid, "script_generation", {
+        "characters": [{"character_id": "char_a", "name": "甲", "description": "新描述"}],
+    })
+    assert patched["artifact"]["characters"][0]["description"] == "新描述"
 
 
 def test_update_artifact_lock_allows_display_fields_and_preview_clear():

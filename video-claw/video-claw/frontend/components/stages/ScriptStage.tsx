@@ -1767,7 +1767,7 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
         <StageActions
           status={state.status}
           onConfirm={onConfirm}
-          showConfirm={showConfirm}
+          showConfirm={showConfirm && !scriptLocked}
           reconfirm={state.reconfirm}
           onExecute={onExecute}
           onRegenerateStage={onRegenerateStage}
