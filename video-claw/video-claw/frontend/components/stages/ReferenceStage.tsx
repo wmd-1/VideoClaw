@@ -11,6 +11,7 @@ import StageProgress from './StageProgress';
 import ImageLightbox from './ImageLightbox';
 import RewriteResultBadge, { type RewriteResult } from './RewriteResultBadge';
 import AssetEvaluationBadge, { type AssetEvaluation } from './AssetEvaluationBadge';
+import { userVisibleError } from '@/lib/userFacingError.mjs';
 import {
   ImageUploadErrorDialog,
   ImageUploadSpecHint,
@@ -184,6 +185,7 @@ function SceneRow({
   onUploadImage,
   isUploading,
   stagesReady,
+  isAdmin = false,
 }: {
   scene: SceneItem;
   canEdit: boolean;
@@ -202,6 +204,7 @@ function SceneRow({
   onUploadImage: (file: File) => void;
   isUploading?: boolean;
   stagesReady: boolean;
+  isAdmin?: boolean;
 }) {
   const isRunning = scene.status === 'running' || isRegenerating;
   const isPending = scene.status === 'pending';
@@ -218,7 +221,7 @@ function SceneRow({
       {/* 左侧: 提示词 */}
       <div className="w-full xl:w-80 xl:flex-shrink-0 p-4 border-b xl:border-b-0 xl:border-r border-gray-100 flex flex-col">
         <div className="flex items-center gap-2 mb-2">
-          <RewriteResultBadge rewriteResult={scene.rewrite_result} />
+          <RewriteResultBadge rewriteResult={scene.rewrite_result} isAdmin={isAdmin} />
           <span className="flex items-center justify-center h-6 px-1.5 rounded-full bg-emerald-100 text-emerald-700 text-[10px] font-bold flex-shrink-0 whitespace-nowrap">
             {scene.index ?? shortSceneLabel(scene.id)}
           </span>
@@ -403,7 +406,7 @@ function SceneRow({
 }
 
 /* ─── 主组件 ─── */
-export default function ReferenceStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, onUpdateArtifact, onArtifactMutated, onSaveSelections, showConfirm, isRunning, hasPendingItems, hasNextStageStarted, scriptArtifact, flaggedItems, onNavigateStage, videoGenerationMode, stagesReady = true }: StageViewProps) {
+export default function ReferenceStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, onUpdateArtifact, onArtifactMutated, onSaveSelections, showConfirm, isRunning, hasPendingItems, hasNextStageStarted, scriptArtifact, flaggedItems, onNavigateStage, videoGenerationMode, isAdmin = false, stagesReady = true }: StageViewProps) {
   const artifact = (state.artifact ?? {}) as ReferenceStageArtifact;
   // 跳过形态以“当前视频生成方式”为首要判据；skip 标记仅在 reference 下作辅助证据，
   // 历史残留标记在非 reference 模式下 MUST NOT 触发跳过说明（D5）
@@ -659,7 +662,7 @@ export default function ReferenceStage({ state, sessionId, onConfirm, onInterven
         )}
 
         {state.error && (
-          <div className="text-sm text-red-600 bg-red-50 border border-red-200 p-4 rounded-xl mb-4">{state.error}</div>
+          <div className="text-sm text-red-600 bg-red-50 border border-red-200 p-4 rounded-xl mb-4">{userVisibleError(state.error, isAdmin)}</div>
         )}
 
         {/* ═══ 跳过形态（reference 模式）═══ */}
@@ -712,7 +715,7 @@ export default function ReferenceStage({ state, sessionId, onConfirm, onInterven
                           className={`relative ${flaggedItems?.[scene.id] ? 'rounded-xl ring-2 ring-red-400 ring-offset-2' : ''}`}
                         >
                           {flaggedItems?.[scene.id] && (
-                            <FlaggedItemBanner flag={flaggedItems[scene.id]} currentStage="reference_generation" onNavigateStage={onNavigateStage} />
+                            <FlaggedItemBanner flag={flaggedItems[scene.id]} currentStage="reference_generation" onNavigateStage={onNavigateStage} isAdmin={isAdmin} />
                           )}
                           <SceneRow
                             scene={scene}
@@ -732,6 +735,7 @@ export default function ReferenceStage({ state, sessionId, onConfirm, onInterven
                             onUploadImage={file => handleUploadImage(scene.id, file)}
                             isUploading={uploadingIds.has(scene.id)}
                             stagesReady={stagesReady}
+                            isAdmin={isAdmin}
                           />
                         </div>
                       ))}

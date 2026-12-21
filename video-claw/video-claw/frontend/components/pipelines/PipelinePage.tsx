@@ -49,6 +49,7 @@ import {
 } from '@/lib/workflowApi';
 import { fetchModelGroupsByType, groupModelOptions } from '@/lib/modelRegistry';
 import { apiFetch, useIdentity } from '@/lib/identityGuard';
+import { userVisibleOperationError } from '@/lib/userFacingError.mjs';
 import {
   VIDEO_RATIOS,
   VIDEO_RESOLUTIONS,
@@ -1112,7 +1113,7 @@ export default function PipelinePage({ pipeline, title, subtitle }: PipelinePage
       const fresh = await fetchPipelineTask(started.task_id);
       setTask(fresh);
     } catch (e: unknown) {
-      setError((e as Error | null)?.message || '启动失败');
+      setError(userVisibleOperationError((e as Error | null)?.message || '启动失败', isAdmin));
       setRunning(false);
     }
   };

@@ -2,6 +2,7 @@
 
 import type { ExecutionPreview } from '@/lib/workflowApi';
 import { mediaUrl } from '@/lib/basePath';
+import { USER_ITEM_ERROR_FALLBACK, userVisibleError } from '@/lib/userFacingError.mjs';
 
 const TYPE_LABELS: Record<string, string> = {
   characters: '角色',
@@ -22,7 +23,7 @@ const STATUS_LABELS: Record<string, string> = {
  * 上次未完成执行的只读摘要（execution_preview）。
  * 与正式结果严格区分：不改阶段产物、不推进停点，也不提供“应用/确认”动作。
  */
-export default function LastRunNotice({ preview }: { preview: ExecutionPreview }) {
+export default function LastRunNotice({ preview, isAdmin = false }: { preview: ExecutionPreview; isAdmin?: boolean }) {
   const items = preview.items || [];
   const done = items.filter(item => item.status === 'done').length;
   const failed = items.filter(item => item.status === 'failed').length;
@@ -45,7 +46,7 @@ export default function LastRunNotice({ preview }: { preview: ExecutionPreview }
         以下仅为上次执行的条目摘要，未写入正式结果；当前阶段内容仍是最后一次成功结果或你已保存的修改。已完成条目的文件已保留，重新执行本阶段时会作为候选版本加入，不会自动替换当前选择。
       </p>
       {!interrupted && preview.error && (
-        <p className="text-xs text-red-600 break-all">失败原因：{preview.error}</p>
+        <p className="text-xs text-red-600 break-all">失败原因：{userVisibleError(preview.error, isAdmin)}</p>
       )}
       <details className="text-xs text-slate-700">
         <summary className="cursor-pointer select-none text-slate-600">查看条目</summary>
@@ -67,7 +68,7 @@ export default function LastRunNotice({ preview }: { preview: ExecutionPreview }
                   查看产物
                 </a>
               )}
-              {item.error && <span className="text-red-600 break-all">{item.error}</span>}
+              {item.error && <span className="text-red-600 break-all">{userVisibleError(item.error, isAdmin, USER_ITEM_ERROR_FALLBACK)}</span>}
             </li>
           ))}
         </ul>

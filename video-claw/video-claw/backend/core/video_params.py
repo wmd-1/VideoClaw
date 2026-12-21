@@ -54,13 +54,13 @@ def duration_range(model: str, contract: Any = None) -> Tuple[int, int]:
         return low, high
     contract = declared
     if declared_low > declared_high:
-        raise ValueError(f"视频模型 {model} 的 duration 能力区间非法：{contract}")
+        raise ValueError(f"视频模型的 duration 能力区间非法：{contract}")
 
     low = max(low, declared_low)
     high = min(high, declared_high)
     if low > high:
         raise ValueError(
-            f"视频模型 {model} 的时长能力与 H3 {H3_DURATION_RANGE[0]}~{H3_DURATION_RANGE[1]}s 无交集"
+            f"视频模型的时长能力与协议时长区间 {H3_DURATION_RANGE[0]}~{H3_DURATION_RANGE[1]}s 无交集"
         )
     return low, high
 
@@ -82,7 +82,7 @@ def resolve_effective_duration(
     adjustments: List[str] = []
     if effective != base:
         adjustments.append(
-            f"时长 {base}s（{source}）按 H3 {H3_DURATION_RANGE[0]}~{H3_DURATION_RANGE[1]}s "
+            f"时长 {base}s（{source}）按协议时长区间 {H3_DURATION_RANGE[0]}~{H3_DURATION_RANGE[1]}s "
             f"与模型能力（有效区间 {low}~{high}s）夹取为 {effective}s"
         )
     return effective, adjustments

@@ -9,6 +9,7 @@ import StageActions from './StageActions';
 import StageProgress from './StageProgress';
 import RewriteResultBadge, { type RewriteResult } from './RewriteResultBadge';
 import { formatStaleReasons } from '@/lib/promptSources';
+import { USER_ITEM_ERROR_FALLBACK, userVisibleError } from '@/lib/userFacingError.mjs';
 
 import { apiFetch } from "@/lib/identityGuard";
 /* ─── 类型 ─── */
@@ -66,8 +67,8 @@ function promptSourceView(clip: ClipItem): { text: string; className: string; ti
   }
   if (meta.source === 'h3') {
     return meta.freshness === 'fresh'
-      ? { text: 'H3 改写', className: 'bg-violet-100 text-violet-700' }
-      : { text: 'H3 改写（非新鲜）', className: 'bg-amber-100 text-amber-700' };
+      ? { text: '提示词改写', className: 'bg-violet-100 text-violet-700' }
+      : { text: '提示词改写（非新鲜）', className: 'bg-amber-100 text-amber-700' };
   }
   if (meta.source === 'description') {
     const reasons = joinReasons();
@@ -145,7 +146,7 @@ function PromptDetails({
       return meta.freshness === 'fresh' ? '内容仍匹配当前分镜' : '当前分镜已变化';
     }
     if (meta.source === 'h3') {
-      return meta.freshness === 'fresh' ? '内容仍匹配当前改写输入' : 'H3 结果可能已过期';
+      return meta.freshness === 'fresh' ? '内容仍匹配当前改写输入' : '改写结果可能已过期';
     }
     if (meta.source === 'description') return '使用分镜描述作为正文';
     return '缺少输入记录，无法判断';
@@ -377,6 +378,7 @@ function ClipRow({
   disabled,
   isSaving,
   allowMissingGenerate,
+  isAdmin = false,
 }: {
   clip: ClipItem;
   editDesc?: string;
@@ -399,6 +401,7 @@ function ClipRow({
   disabled?: boolean;
   isSaving?: boolean;
   allowMissingGenerate?: boolean;
+  isAdmin?: boolean;
 }) {
   const isRunning = clip.status === 'running' || isRegenerating;
   const isPending = clip.status === 'pending';
@@ -416,7 +419,7 @@ function ClipRow({
       {/* 左侧: 描述信息 */}
       <div className="w-full xl:w-80 xl:flex-shrink-0 p-4 border-b xl:border-b-0 xl:border-r border-gray-100 flex flex-col">
         <div className="flex items-center gap-2 mb-2">
-          <RewriteResultBadge rewriteResult={clip.rewrite_result} />
+          <RewriteResultBadge rewriteResult={clip.rewrite_result} isAdmin={isAdmin} />
           <PromptSourceBadge clip={clip} />
           <span className="flex items-center justify-center h-6 px-1.5 rounded-full bg-rose-100 text-rose-700 text-[10px] font-bold flex-shrink-0 whitespace-nowrap">
             {clip.index ?? clip.id.replace('Scene_', '')}
@@ -434,15 +437,20 @@ function ClipRow({
             </span>
           )}
           {isFailed && (
-            <span className="text-[10px] bg-red-50 text-red-500 px-1.5 py-0.5 rounded" title={clip.error || undefined}>失败</span>
+            <span
+              className="text-[10px] bg-red-50 text-red-500 px-1.5 py-0.5 rounded"
+              title={isAdmin ? (clip.error || undefined) : undefined}
+            >
+              失败
+            </span>
           )}
           {/* 条目级失败原因：无原因的占位片段不渲染，避免把“未尝试”误读为失败原因 */}
           {isFailed && clip.error && (
             <span
               className="min-w-0 max-w-[260px] truncate text-[10px] text-red-400"
-              title={`${clip.error_type ? clip.error_type + '：' : ''}${clip.error}`}
+              title={isAdmin ? `${clip.error_type ? clip.error_type + '：' : ''}${clip.error}` : undefined}
             >
-              {clip.error_type ? `${clip.error_type}：` : ''}{clip.error}
+              {isAdmin && clip.error_type ? `${clip.error_type}：` : ''}{userVisibleError(clip.error, isAdmin, USER_ITEM_ERROR_FALLBACK)}
             </span>
           )}
           {/* 编辑/保存按钮 */}
@@ -638,7 +646,7 @@ function ClipRow({
 }
 
 /* ─── 主组件 ─── */
-export default function VideoStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, onUpdateArtifact, onArtifactMutated, onSaveSelections, showConfirm, isRunning, referenceArtifact, hasPendingItems, hasNextStageStarted, scriptArtifact, flaggedItems, dispatchNotice, onNavigateStage, artifacts, videoGenerationMode, stagesReady = true }: StageViewProps) {
+export default function VideoStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, onUpdateArtifact, onArtifactMutated, onSaveSelections, showConfirm, isRunning, referenceArtifact, hasPendingItems, hasNextStageStarted, scriptArtifact, flaggedItems, dispatchNotice, onNavigateStage, artifacts, videoGenerationMode, isAdmin = false, stagesReady = true }: StageViewProps) {
   const artifact = (state.artifact ?? {}) as VideoStageArtifact;
   // 提取剧集标题映射
   const episodeTitleMap = React.useMemo(() => {
@@ -935,7 +943,7 @@ export default function VideoStage({ state, sessionId, onConfirm, onIntervene, o
         )}
 
         {state.error && (
-          <div className="text-sm text-red-600 bg-red-50 border border-red-200 p-4 rounded-xl mb-4">{state.error}</div>
+          <div className="text-sm text-red-600 bg-red-50 border border-red-200 p-4 rounded-xl mb-4">{userVisibleError(state.error, isAdmin)}</div>
         )}
 
         {/* ═══ 视频列表 ═══ */}
@@ -979,7 +987,7 @@ export default function VideoStage({ state, sessionId, onConfirm, onIntervene, o
                             className={`relative ${flag ? 'rounded-xl ring-2 ring-red-400 ring-offset-2' : ''}`}
                           >
                             {flag && (
-                              <FlaggedItemBanner flag={flag} currentStage="video_generation" onNavigateStage={onNavigateStage} />
+                              <FlaggedItemBanner flag={flag} currentStage="video_generation" onNavigateStage={onNavigateStage} isAdmin={isAdmin} />
                             )}
                             {!hasRef && (
                               <div className="mb-2 px-3 py-2 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-700 flex items-center gap-2">
@@ -1007,6 +1015,7 @@ export default function VideoStage({ state, sessionId, onConfirm, onIntervene, o
                               disabled={!hasRef || !stagesReady}
                               isSaving={savingIds.has(clip.id)}
                               allowMissingGenerate={state.status !== 'pending'}
+                              isAdmin={isAdmin}
                             />
                           </div>
                         );

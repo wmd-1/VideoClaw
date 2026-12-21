@@ -10,6 +10,7 @@ import type { StageViewProps } from './types';
 import StageActions from './StageActions';
 import StageProgress from './StageProgress';
 import { getStoryboardCoverage, type ScriptEpisodeLike } from '@/lib/storyboardCoverage';
+import { userVisibleError } from '@/lib/userFacingError.mjs';
 
 // ─── 类型定义 ───
 
@@ -74,6 +75,7 @@ export default function StoryboardStage({
   hasNextStageStarted,
   scriptArtifact,
   castReparseReady = true,
+  isAdmin = false,
   stagesReady = true
 }: StageViewProps) {
   const artifactData = (state.artifact ?? {}) as { episodes?: Episode[]; payload?: { episodes?: Episode[] } };
@@ -355,7 +357,7 @@ export default function StoryboardStage({
         {state.error && (
           <div role="alert" className="mb-4 flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
             <AlertCircle className="mt-0.5 h-4 w-4 flex-shrink-0" />
-            <span>{state.error}</span>
+            <span>{userVisibleError(state.error, isAdmin)}</span>
           </div>
         )}
 

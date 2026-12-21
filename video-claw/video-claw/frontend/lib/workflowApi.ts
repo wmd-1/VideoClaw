@@ -355,7 +355,7 @@ export class ModelUnavailableError extends Error {
   detail: ModelUnavailableDetail;
 
   constructor(detail: ModelUnavailableDetail) {
-    super(detail.reason || `模型不可用：${detail.model || ''}`);
+    super(detail.reason || '模型不可用');
     this.name = 'ModelUnavailableError';
     this.detail = detail;
   }

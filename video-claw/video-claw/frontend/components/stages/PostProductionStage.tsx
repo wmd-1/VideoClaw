@@ -6,6 +6,7 @@ import type { StageViewProps } from './types';
 import { assetUrl } from './utils';
 import StageProgress from './StageProgress';
 import StageActions from './StageActions';
+import { userVisibleError } from '@/lib/userFacingError.mjs';
 
 /* ─── 本地结构类型（后端动态 JSON，按消费字段声明） ─── */
 interface FinalVideoItem {
@@ -30,7 +31,7 @@ interface ClipStatItem {
   duration?: number | string;
 }
 
-export default function PostProductionStage({ state, onConfirm, onIntervene, onExecute, onRegenerateStage, isRunning, hasPendingItems, hasNextStageStarted, artifacts, scriptArtifact, stagesReady = true }: StageViewProps) {
+export default function PostProductionStage({ state, onConfirm, onIntervene, onExecute, onRegenerateStage, isRunning, hasPendingItems, hasNextStageStarted, artifacts, scriptArtifact, isAdmin = false, stagesReady = true }: StageViewProps) {
   // 提取最终视频列表
   const artifact = state.artifact as PostProductionArtifact | undefined;
   const finalVideos: FinalVideoItem[] = artifact?.final_videos || [];
@@ -95,7 +96,7 @@ export default function PostProductionStage({ state, onConfirm, onIntervene, onE
         )}
 
         {state.error && (
-          <div className="text-sm text-red-600 bg-red-50 border border-red-200 p-4 rounded-xl mb-4">{state.error}</div>
+          <div className="text-sm text-red-600 bg-red-50 border border-red-200 p-4 rounded-xl mb-4">{userVisibleError(state.error, isAdmin)}</div>
         )}
 
         {/* 最终视频列表 */}

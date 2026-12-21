@@ -99,4 +99,6 @@ export interface StageViewProps {
   castReparseReady?: boolean;
   castSuggestions?: CastSuggestion[];
   castPollPaused?: boolean;
+  /** 是否管理员身份：普通成员不展示原始错误原文（仅保留中性文案） */
+  isAdmin?: boolean;
 }

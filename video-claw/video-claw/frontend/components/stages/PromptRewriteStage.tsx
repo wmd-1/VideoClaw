@@ -9,6 +9,7 @@ import StageActions from './StageActions';
 import { pruneDraftsByContent } from '@/lib/assetMerge';
 import { formatStaleReasons } from '@/lib/promptSources';
 import { assessPromptRewrite } from '@/lib/promptRewriteQuality';
+import { USER_ITEM_ERROR_FALLBACK, userVisibleError } from '@/lib/userFacingError.mjs';
 
 import { apiFetch } from "@/lib/identityGuard";
 interface RewriteItem {
@@ -69,6 +70,19 @@ const STATUS_LABEL: Record<string, string> = {
   pending: '待改写',
 };
 
+/** 输入模式仅给可读中文标签，不展示下游模型的内部模式代号 */
+const INPUT_MODE_LABEL: Record<string, string> = {
+  T2VA: '文本模式',
+  I2VA: '首帧模式',
+  L2VA: '尾帧模式',
+  FL2VA: '首尾帧模式',
+  REF2VA: '参考图模式',
+};
+
+function inputModeLabel(mode: string): string {
+  return INPUT_MODE_LABEL[mode.toUpperCase()] || '未知模式';
+}
+
 // 未启用判定的权威源：/api/stages 的 prompt_rewrite_enabled。
 // 不得拿本地 stageOrder 判定：冷启动瞬间它是默认阶段集合，会在启用态误报「未启用」。
 // 加载中与请求失败均归为「未知」：不提示未启用（宁可不说，不可说错）。
@@ -117,6 +131,7 @@ export default function PromptRewriteStage({
   onUpdateArtifact,
   showConfirm,
   isRunning,
+  isAdmin = false,
   stagesReady = true,
   onNavigateStage,
 }: StageViewProps) {
@@ -279,7 +294,7 @@ export default function PromptRewriteStage({
               : state.status === 'pending'
                 ? '本阶段会把每个分镜的镜头描述改写为视频模型的规范提示词（原生实现：知识资产内嵌 + 本地 LLM 调用，输入模式由视频生成方式与素材角色推导）。请先完成分镜与参考图阶段，然后执行本阶段。'
                 : state.status === 'error'
-                  ? `执行失败：${state.error || '未知错误'}`
+                  ? `执行失败：${state.error ? userVisibleError(state.error, isAdmin) : '未知错误'}`
                   : '暂无改写结果'}
           </p>
           {state.status !== 'running' && (
@@ -336,7 +351,7 @@ export default function PromptRewriteStage({
       {disabledNotice}
       {progressNode}
       <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-xs text-blue-700">
-        修改 H3 正文不会自动重生成视频；保存后请前往视频阶段，手动重生成对应片段。
+        修改改写正文不会自动重生成视频；保存后请前往视频阶段，手动重生成对应片段。
       </div>
       {/* 汇总条 */}
       <div className="rounded-2xl border border-gray-200 bg-white p-4 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-gray-500">
@@ -362,7 +377,7 @@ export default function PromptRewriteStage({
                 <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-50 text-blue-600">{item.duration}s</span>
               )}
               {item.input_mode && (
-                <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-50 text-purple-600">{item.input_mode}</span>
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-50 text-purple-600">{inputModeLabel(item.input_mode)}</span>
               )}
               {item.needs_regeneration ? (
                 <span
@@ -390,7 +405,7 @@ export default function PromptRewriteStage({
               </p>
             )}
             {item.status === 'failed' && item.error && (
-              <p className="text-xs text-red-500">错误：{item.error}</p>
+              <p className="text-xs text-red-500">错误：{userVisibleError(item.error, isAdmin, USER_ITEM_ERROR_FALLBACK)}</p>
             )}
 
             {/* 改写结果（可编辑） */}

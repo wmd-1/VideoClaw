@@ -93,7 +93,7 @@ def test_non_h3_model_below_five_is_raised_with_h3_reason(monkeypatch):
     _patch_range(monkeypatch, 2, 15)
     value, adjustments = resolve_effective_duration(2, None, model="wan2.6-i2v-flash")
     assert value == 5
-    assert adjustments and "H3 5~15" in adjustments[0]
+    assert adjustments and "5~15" in adjustments[0]
     # 区间内不受影响
     assert resolve_effective_duration(12, None, model="wan2.6-i2v-flash") == (12, [])
 
@@ -137,7 +137,7 @@ def test_profile_contract_duration_overrides_model_chain(monkeypatch):
     contract = {"duration": {"min": 4, "max": 6}}
     assert resolve_effective_duration(12, None, model="m1", contract=contract) == (
         6,
-        ["时长 12s（分镜时长）按 H3 5~15s 与模型能力（有效区间 5~6s）夹取为 6s"],
+        ["时长 12s（分镜时长）按协议时长区间 5~15s 与模型能力（有效区间 5~6s）夹取为 6s"],
     )
     segments = PromptRewriteAgent._collect_segments(
         STORYBOARD, model="m1", session_override=12, contract=contract

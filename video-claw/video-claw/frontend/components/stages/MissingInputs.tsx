@@ -4,6 +4,7 @@ import { AlertTriangle } from 'lucide-react';
 import type { MissingInput } from '@/lib/workflowApi';
 import { STAGES } from '../TopBar';
 import type { FlaggedItem } from './types';
+import { userVisibleOperationError } from '@/lib/userFacingError.mjs';
 
 function stageName(stageId: string): string {
   return STAGES.find(stage => stage.id === stageId)?.name || stageId;
@@ -16,9 +17,11 @@ function stageName(stageId: string): string {
 export function MissingInputsNotice({
   items,
   onNavigateStage,
+  isAdmin = false,
 }: {
   items: MissingInput[];
   onNavigateStage?: (stage: string) => void;
+  isAdmin?: boolean;
 }) {
   const sources = Array.from(new Set(items.map(item => item.source_stage).filter(stage => stage !== 'input')));
   return (
@@ -30,7 +33,7 @@ export function MissingInputsNotice({
       <ul className="space-y-1 text-xs text-red-700">
         {items.map(item => (
           <li key={`${item.source_stage}:${item.container}:${item.item_id}:${item.field}`}>
-            · {stageName(item.source_stage)}：{item.message}
+            · {stageName(item.source_stage)}：{userVisibleOperationError(item.message, isAdmin)}
           </li>
         ))}
       </ul>
@@ -57,15 +60,17 @@ export function FlaggedItemBanner({
   flag,
   currentStage,
   onNavigateStage,
+  isAdmin = false,
 }: {
   flag: FlaggedItem;
   currentStage: string;
   onNavigateStage?: (stage: string) => void;
+  isAdmin?: boolean;
 }) {
   return (
     <div data-testid="flagged-item" className="mb-2 px-3 py-2 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700 flex flex-wrap items-center gap-2">
       <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-      <span className="flex-1 min-w-0 break-all">{flag.message}</span>
+      <span className="flex-1 min-w-0 break-all">{userVisibleOperationError(flag.message, isAdmin)}</span>
       {flag.sourceStage !== currentStage && onNavigateStage ? (
         <button
           type="button"

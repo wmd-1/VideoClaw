@@ -3,6 +3,7 @@
 import React from 'react';
 import { AlertTriangle, RefreshCw, Settings2, Upload, X } from 'lucide-react';
 import type { ModelUnavailableDetail } from '@/lib/workflowApi';
+import { USER_ERROR_FALLBACK } from '@/lib/userFacingError.mjs';
 
 const STAGE_LABELS: Record<string, string> = {
   character_design: '角色/场景设计',
@@ -119,6 +120,9 @@ const ERROR_CODE_COPY: Record<string, FallbackCopy> = {
   pool_unavailable: POOL_COPY,
 };
 
+/** 含内部能力声明/任务术语的错误码：仅在管理员视图展示专属文案 */
+const ADMIN_ONLY_ERROR_CODES = new Set(['task_not_supported', 'tasks_invalid']);
+
 /** 模型不可用引导弹窗：上传图片（仅图片阶段）/ 更换模型 / 重试 */
 export default function ModelFallbackDialog({
   detail,
@@ -128,6 +132,7 @@ export default function ModelFallbackDialog({
   onRetry,
   onClose,
   canChangeModel = true,
+  isAdmin = false,
 }: {
   detail: ModelUnavailableDetail;
   stage: string;
@@ -136,11 +141,19 @@ export default function ModelFallbackDialog({
   onRetry: () => void;
   onClose: () => void;
   canChangeModel?: boolean;
+  isAdmin?: boolean;
 }) {
-  const copy = (detail.error_code ? ERROR_CODE_COPY[detail.error_code] : undefined) ?? STAGE_COPY[stage] ?? DEFAULT_COPY;
+  const errorCopy = detail.error_code && (isAdmin || !ADMIN_ONLY_ERROR_CODES.has(detail.error_code))
+    ? ERROR_CODE_COPY[detail.error_code]
+    : undefined;
+  const copy = errorCopy ?? STAGE_COPY[stage] ?? DEFAULT_COPY;
   const stageLabel = STAGE_LABELS[stage] || '模型生成';
   const fieldLabel = detail.field ? FIELD_LABELS[detail.field] || '' : '';
   const canUpload = copy.canUpload;
+  // 普通成员不暴露具体模型与内部配置原因（管理员保留用于排障）
+  const reasonText = isAdmin
+    ? (detail.reason || '模型不可用')
+    : USER_ERROR_FALLBACK;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onClick={onClose}>
@@ -155,7 +168,7 @@ export default function ModelFallbackDialog({
             <p className="mt-0.5 text-xs text-gray-500">
               {stageLabel}
               {fieldLabel ? ` · ${fieldLabel}` : ''}
-              {detail.model ? `：${detail.model}` : ''}
+              {isAdmin && detail.model ? `：${detail.model}` : ''}
             </p>
           </div>
           <button
@@ -169,7 +182,7 @@ export default function ModelFallbackDialog({
         </div>
 
         <div className="rounded-xl bg-amber-50/70 p-3 text-xs leading-relaxed text-amber-700">
-          <p>原因：{detail.reason || '模型不可用'}</p>
+          <p>原因：{reasonText}</p>
           <p className="mt-1.5 text-amber-600">{copy.body}</p>
           <p className="mt-1.5 text-amber-600">{copy.hint}</p>
           {!canChangeModel && (

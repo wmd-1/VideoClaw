@@ -43,6 +43,7 @@ import { clampStageToFrontier, deriveDownstreamStage, deriveFrontierStage, isPen
 import { evaluateVideoGate } from '@/lib/videoGate.mjs';
 import { buildWorkflowUrl } from '@/lib/workflowUrl.mjs';
 import { useIdentity } from '@/lib/identityGuard';
+import { userVisibleError } from '@/lib/userFacingError.mjs';
 import {
   ScriptStage,
   CharacterStage,
@@ -1819,7 +1820,10 @@ export default function WorkflowPanel() {
         }
         commitStageState(token, stageId, {
           status: 'error',
-          error: (error as Error).message,
+          // 普通成员不暴露具体模型与内部配置原因（管理员保留原文用于排障）
+          error: error instanceof ModelUnavailableError
+            ? userVisibleError((error as Error).message, isAdmin)
+            : (error as Error).message,
           progressMessage: '执行失败',
         });
         await refreshLastRun(token, sid, stageId);
@@ -3119,12 +3123,12 @@ export default function WorkflowPanel() {
       )}
       {state?.lastRun && state.status !== 'running' && (
         <div className="shrink-0">
-          <LastRunNotice preview={state.lastRun} />
+          <LastRunNotice preview={state.lastRun} isAdmin={isAdmin} />
         </div>
       )}
       {state?.status === 'error' && state.missingInputs && state.missingInputs.length > 0 && (
         <div className="shrink-0">
-          <MissingInputsNotice items={state.missingInputs} onNavigateStage={handleStageClick} />
+          <MissingInputsNotice items={state.missingInputs} onNavigateStage={handleStageClick} isAdmin={isAdmin} />
         </div>
       )}
       {downstreamStage && (
@@ -3173,6 +3177,7 @@ export default function WorkflowPanel() {
         castReparseReady={scriptControl.ready}
         castSuggestions={scriptControl.suggestions}
         castPollPaused={castPollPaused}
+        isAdmin={isAdmin}
         artifacts={Object.keys(stageStates).reduce((acc: Record<string, unknown>, key) => {
           acc[key] = stageStates[key].artifact;
           return acc;
@@ -3333,6 +3338,7 @@ export default function WorkflowPanel() {
           detail={modelFallback.detail}
           stage={modelFallback.stage}
           canChangeModel={isAdmin}
+          isAdmin={isAdmin}
           onClose={() => setModelFallback(null)}
           onUpload={() => {
             const target = modelFallback.stage;

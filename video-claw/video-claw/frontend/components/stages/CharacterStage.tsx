@@ -11,6 +11,7 @@ import StageProgress from './StageProgress';
 import ImageLightbox from './ImageLightbox';
 import RewriteResultBadge, { type RewriteResult } from './RewriteResultBadge';
 import AssetEvaluationBadge, { type AssetEvaluation } from './AssetEvaluationBadge';
+import { userVisibleError } from '@/lib/userFacingError.mjs';
 import {
   ImageUploadErrorDialog,
   ImageUploadSpecHint,
@@ -158,6 +159,7 @@ function AssetRow({
   isStageRunning,
   isRegenerating,
   isUploading,
+  isAdmin = false,
 }: {
   asset: AssetVersion;
   type: 'character' | 'setting';
@@ -173,6 +175,7 @@ function AssetRow({
   isStageRunning?: boolean;
   isRegenerating?: boolean;
   isUploading?: boolean;
+  isAdmin?: boolean;
 }) {
   const isRunning = asset.status === 'running' || isRegenerating;
   const isPending = asset.status === 'pending';
@@ -188,7 +191,7 @@ function AssetRow({
       {/* 左侧: 描述 */}
       <div className="w-full xl:w-80 xl:flex-shrink-0 p-4 border-b xl:border-b-0 xl:border-r border-gray-100 flex flex-col">
         <div className="flex items-center gap-2 mb-2">
-          <RewriteResultBadge rewriteResult={asset.rewrite_result} />
+          <RewriteResultBadge rewriteResult={asset.rewrite_result} isAdmin={isAdmin} />
           {type === 'character'
             ? <Users className="w-3.5 h-3.5 text-violet-500" />
             : <MapPin className="w-3.5 h-3.5 text-emerald-500" />
@@ -359,7 +362,7 @@ function AssetRow({
 }
 
 /* ─── 主组件 ─── */
-export default function CharacterStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, onUpdateArtifact, onArtifactMutated, onSaveSelections, showConfirm, isRunning, hasPendingItems, hasNextStageStarted, flaggedItems, onNavigateStage, stagesReady = true }: StageViewProps) {
+export default function CharacterStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, onUpdateArtifact, onArtifactMutated, onSaveSelections, showConfirm, isRunning, hasPendingItems, hasNextStageStarted, flaggedItems, onNavigateStage, isAdmin = false, stagesReady = true }: StageViewProps) {
   const characters: AssetVersion[] = (state.artifact as CharacterStageArtifact | undefined)?.characters || [];
   const settingsData: AssetVersion[] = (state.artifact as CharacterStageArtifact | undefined)?.settings || [];
 
@@ -547,7 +550,7 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
         )}
 
         {state.error && (
-          <div className="text-sm text-red-600 bg-red-50 border border-red-200 p-4 rounded-xl mb-4">{state.error}</div>
+          <div className="text-sm text-red-600 bg-red-50 border border-red-200 p-4 rounded-xl mb-4">{userVisibleError(state.error, isAdmin)}</div>
         )}
 
         {/* ═══ 角色列表 ═══ */}
@@ -564,7 +567,7 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
                   className={flaggedItems?.[asset.id] ? 'rounded-xl ring-2 ring-red-400 ring-offset-2' : undefined}
                 >
                   {flaggedItems?.[asset.id] && (
-                    <FlaggedItemBanner flag={flaggedItems[asset.id]} currentStage="character_design" onNavigateStage={onNavigateStage} />
+                    <FlaggedItemBanner flag={flaggedItems[asset.id]} currentStage="character_design" onNavigateStage={onNavigateStage} isAdmin={isAdmin} />
                   )}
                   <AssetRow
                     asset={{ ...asset, selected: getCharSelected(asset) }}
@@ -581,6 +584,7 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
                     isStageRunning={state.status === 'running'}
                     isRegenerating={regeneratingIds.has(asset.id)}
                     isUploading={uploadingIds.has(asset.id)}
+                    isAdmin={isAdmin}
                   />
                 </div>
               ))}
@@ -602,7 +606,7 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
                   className={flaggedItems?.[asset.id] ? 'rounded-xl ring-2 ring-red-400 ring-offset-2' : undefined}
                 >
                   {flaggedItems?.[asset.id] && (
-                    <FlaggedItemBanner flag={flaggedItems[asset.id]} currentStage="character_design" onNavigateStage={onNavigateStage} />
+                    <FlaggedItemBanner flag={flaggedItems[asset.id]} currentStage="character_design" onNavigateStage={onNavigateStage} isAdmin={isAdmin} />
                   )}
                   <AssetRow
                     asset={{ ...asset, selected: getSetSelected(asset) }}
@@ -619,6 +623,7 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
                     isStageRunning={state.status === 'running'}
                     isRegenerating={regeneratingIds.has(asset.id)}
                     isUploading={uploadingIds.has(asset.id)}
+                    isAdmin={isAdmin}
                   />
                 </div>
               ))}

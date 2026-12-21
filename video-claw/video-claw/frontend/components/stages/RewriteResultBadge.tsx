@@ -29,7 +29,13 @@ function PromptPanel({ title, text }: { title: string; text?: string }) {
   );
 }
 
-export default function RewriteResultBadge({ rewriteResult }: { rewriteResult?: RewriteResult | null }) {
+export default function RewriteResultBadge({
+  rewriteResult,
+  isAdmin = false,
+}: {
+  rewriteResult?: RewriteResult | null;
+  isAdmin?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   if (!hasRewriteResult(rewriteResult)) return null;
 
@@ -50,7 +56,9 @@ export default function RewriteResultBadge({ rewriteResult }: { rewriteResult?: 
               <div>
                 <div className="text-sm font-semibold text-gray-900">提示词自动优化记录</div>
                 <div className="mt-0.5 text-xs text-gray-500">
-                  Doctor Agent 已判断该错误可通过重写提示词处理
+                  {isAdmin
+                    ? 'Doctor Agent 已判断该错误可通过重写提示词处理'
+                    : '系统曾尝试自动重写提示词以解决生成失败'}
                 </div>
               </div>
               <button
@@ -68,22 +76,30 @@ export default function RewriteResultBadge({ rewriteResult }: { rewriteResult?: 
                 <PromptPanel title="优化后提示词" text={rewriteResult.optimized_prompt} />
               </div>
               <div className="grid gap-3 rounded-lg border border-amber-100 bg-amber-50 p-3 text-xs text-gray-700 md:grid-cols-2">
-                <div>
-                  <span className="font-semibold text-gray-900">doctor_reason_type：</span>
-                  <span>{rewriteResult.doctor_reason_type || 'unknown'}</span>
-                </div>
-                <div>
-                  <span className="font-semibold text-gray-900">model：</span>
-                  <span>{rewriteResult.model || '无'}</span>
-                </div>
-                <div className="md:col-span-2">
-                  <span className="font-semibold text-gray-900">doctor_reason：</span>
-                  <span>{rewriteResult.doctor_reason || '无'}</span>
-                </div>
-                {rewriteResult.error && (
+                {isAdmin ? (
+                  <>
+                    <div>
+                      <span className="font-semibold text-gray-900">doctor_reason_type：</span>
+                      <span>{rewriteResult.doctor_reason_type || 'unknown'}</span>
+                    </div>
+                    <div>
+                      <span className="font-semibold text-gray-900">model：</span>
+                      <span>{rewriteResult.model || '无'}</span>
+                    </div>
+                    <div className="md:col-span-2">
+                      <span className="font-semibold text-gray-900">doctor_reason：</span>
+                      <span>{rewriteResult.doctor_reason || '无'}</span>
+                    </div>
+                    {rewriteResult.error && (
+                      <div className="md:col-span-2">
+                        <span className="font-semibold text-gray-900">error：</span>
+                        <span className="break-words">{rewriteResult.error}</span>
+                      </div>
+                    )}
+                  </>
+                ) : (
                   <div className="md:col-span-2">
-                    <span className="font-semibold text-gray-900">error：</span>
-                    <span className="break-words">{rewriteResult.error}</span>
+                    该条目曾因生成失败自动优化过提示词；如仍失败，请稍后重试或联系管理员。
                   </div>
                 )}
               </div>

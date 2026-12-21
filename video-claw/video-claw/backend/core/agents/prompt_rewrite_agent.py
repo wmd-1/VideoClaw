@@ -1504,6 +1504,6 @@ class PromptRewriteAgent(AgentInterface):
         """阶段执行前置校验：未启用时抛出明确错误（由编排器/路由层调用）。"""
         if not Config.H3_REWRITE_ENABLED:
             raise ValueError(
-                "提示词改写阶段未启用：请在设置页「H3 提示词改写」开启 enable，"
-                "或在 .env 配置 VC_H3_REWRITE__ENABLE=true"
+                "提示词改写阶段未启用：请在设置页「提示词改写」开启 enable，"
+                "或在 .env 按示例变量开启提示词改写开关（变量说明见 .env.example）"
             )

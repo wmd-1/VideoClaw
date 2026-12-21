@@ -9,6 +9,7 @@ import StageProgress from './StageProgress';
 import { apiFetch } from "@/lib/identityGuard";
 import { diffText } from "@/lib/textDiff";
 import { resolveDurationPolicyNotice } from '@/lib/durationPolicyNotice.mjs';
+import { userVisibleError, userVisibleOperationError } from '@/lib/userFacingError.mjs';
 import {
   acceptCastReparseStale,
   ApiRequestError,
@@ -245,7 +246,7 @@ function LoglineSummaryBar({ logline }: { logline: LoglineData }) {
   );
 }
 
-export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, scriptSource, onUpdateArtifact, onArtifactMutated, showConfirm, isRunning, hasPendingItems, hasNextStageStarted, staleStoryboardEpisodes, staleFinalVideos, onRegenerateStoryboardEpisodes, scriptLocked = false, castReparse = null, castReparseReady = true, castSuggestions = [], castPollPaused = false, stagesReady = true }: StageViewProps) {
+export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, scriptSource, onUpdateArtifact, onArtifactMutated, showConfirm, isRunning, hasPendingItems, hasNextStageStarted, staleStoryboardEpisodes, staleFinalVideos, onRegenerateStoryboardEpisodes, scriptLocked = false, castReparse = null, castReparseReady = true, castSuggestions = [], castPollPaused = false, isAdmin = false, stagesReady = true }: StageViewProps) {
   const data = (state.artifact || {}) as ScriptData;
 
   const isLoglinePhase = data.phase === 'logline_selection' || data.phase === 'logline_confirm' || data.phase === 'mode_selection';
@@ -324,11 +325,11 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
     setPolicyNotice(
       resolveDurationPolicyNotice({
         status: state.status,
-        error: state.error,
+        error: state.error ? userVisibleOperationError(state.error, isAdmin) : state.error,
         reconfirm: state.reconfirm,
       }).text,
     );
-  }, [policyRunning, isRunning, state.status, state.error, state.reconfirm]);
+  }, [policyRunning, isRunning, state.status, state.error, state.reconfirm, isAdmin]);
 
   const beginPolicyAdjust = (policy: 'compress' | 'pad') => {
     setPendingPolicyConfirm(null);
@@ -377,7 +378,7 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
   // 应用失败只展示本次质检触发的错误；弹窗打开期间其它动作失败不误报为“应用失败”
   const reviewApplyAttempted = Boolean(reviewKey) && reviewApplyKey === reviewKey;
   const reviewDisplayError = reviewApplyAttempted && state.status === 'error'
-    ? (state.error || '应用失败，请重试')
+    ? (state.error ? userVisibleOperationError(state.error, isAdmin) : '应用失败，请重试')
     : '';
   /**
    * 集级/成片过期提示全部取 `stageStates` 派生的 props（openspec: stage-view-resync）：
@@ -970,7 +971,7 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
           <div role="alert" className="mb-4 flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
             <AlertCircle className="mt-0.5 h-4 w-4 flex-shrink-0" />
             <span>
-              {actionError.message}
+              {userVisibleOperationError(actionError.message, isAdmin)}
               {actionError.code && <span className="ml-2 font-mono text-[11px]">({actionError.code})</span>}
               {actionError.fields && actionError.fields.length > 0 && (
                 <span className="ml-2">字段：{actionError.fields.join('、')}</span>
@@ -1017,7 +1018,7 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
             )}
             {reparseStatus === 'superseded' && <p className="mt-1 text-xs text-blue-700">旧任务不会覆盖新正文；页面将继续轻轮询最新版本。</p>}
             {reparseStatus === 'accepted_stale' && <p className="mt-1 text-xs text-amber-700">当前使用旧人物/场景继续，存在与正文不一致的风险。</p>}
-            {reparseStatus === 'failed' && castReparse.error && <p className="mt-1 text-xs text-red-700">{castReparse.error}</p>}
+            {reparseStatus === 'failed' && castReparse.error && <p className="mt-1 text-xs text-red-700">{userVisibleOperationError(castReparse.error, isAdmin)}</p>}
             {castSuggestions.length > 0 && (
               <div className="mt-3 space-y-2 border-t border-blue-200 pt-3">
                 {castSuggestions.map(suggestion => (
@@ -1101,7 +1102,7 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
 
         {/* 错误 */}
         {state.error && (
-          <div className="text-sm text-red-600 bg-red-50 border border-red-200 p-4 rounded-xl mb-4">{state.error}</div>
+          <div className="text-sm text-red-600 bg-red-50 border border-red-200 p-4 rounded-xl mb-4">{userVisibleError(state.error, isAdmin)}</div>
         )}
 
         {/* ===== Logline 选择/确认阶段 ===== */}
