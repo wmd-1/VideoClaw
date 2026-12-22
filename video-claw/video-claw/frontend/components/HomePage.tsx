@@ -361,7 +361,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const allowedExtensions = ['.txt', '.md'];
+    const allowedExtensions = ['.txt', '.md', '.docx', '.pdf'];
     const extension = file.name.substring(file.name.lastIndexOf('.')).toLowerCase();
     
     if (!allowedExtensions.includes(extension)) {
@@ -463,7 +463,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
             />
           ) : (
             <div className="min-h-[100px] flex flex-col justify-center gap-3 text-sm text-gray-500">
-              <span>上传 TXT / MD 剧本，系统将按原文保真解析为结构化剧本，并自动提取角色与场景。</span>
+              <span>上传 TXT / MD / DOCX / PDF 剧本，系统将按原文保真解析为结构化剧本，并自动提取角色与场景。</span>
             </div>
           )}
 
@@ -622,7 +622,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
                 type="file"
                 ref={fileInputRef}
                 onChange={handleFileUpload}
-                accept=".txt,.md"
+                accept=".txt,.md,.docx,.pdf"
                 className="hidden"
               />
               <button
