@@ -519,7 +519,7 @@ export default function WorkflowPanel() {
   const ownerRef = useRef<SessionToken>({ sid: null, gen: 0 });
   // sessionId 的同步镜像：异步闭包读 state 会拿到旧值，归属判定一律走 ref。
   const sessionRef = useRef<string | null>(null);
-  // “确认并进入下一步”成功后的乐观前沿：后端 /continue 仍把 current_stage 停在刚确认阶段，
+  // “下一步”成功后的乐观前沿：后端 /continue 仍把 current_stage 停在刚确认阶段，
   // 在下一阶段真正启动前，后续 resync/poll 不得用旧停点把刚解锁的阶段重新锁上。
   // 标记带 sid/gen：A 会话的迟到响应不得写入/清除 B 会话的标记（D9/D11）。
   const pendingFrontierRef = useRef<{ sid: string | null; gen: number; from: string; to: string } | null>(null);
@@ -681,7 +681,7 @@ export default function WorkflowPanel() {
   }, [commitStageStates]);
 
   /**
-   * 后端停点写入的唯一入口：处理“确认并进入下一步”后的乐观前沿。
+   * 后端停点写入的唯一入口：处理“下一步”后的乐观前沿。
    *
    * /continue 成功后后端 current_stage 仍停在刚确认阶段；在下一阶段真正启动前，
    * 后续 resync/poll 读到旧停点时必须保留乐观前沿，否则保存选择/产物写入/cast 重解析
@@ -779,7 +779,7 @@ export default function WorkflowPanel() {
       const statusMap = snapshot?.status || {};
       commitSessionView(token, { globalStatusMap: statusMap });
       // 统一经 applyBackendCurrentStage：默认以后端停点为准（剧本结构变更会归位到剧本），
-      // 但“确认并进入下一步”后下一阶段尚未启动时保留乐观前沿，避免任意写入把它重新锁上。
+      // 但“下一步”后下一阶段尚未启动时保留乐观前沿，避免任意写入把它重新锁上。
       applyBackendCurrentStage(token, snapshot?.current_stage, Boolean(opts.forceCurrentStage));
       applyStatusMapToStages(token, statusMap);
       if (!opts.refreshArtifacts) return;
@@ -1101,7 +1101,7 @@ export default function WorkflowPanel() {
         stageOrder: ALL_stageOrder,
       }) || stageOrder[0];
       // URL target 可能是尚未解锁的下游阶段（刷新前点进去过）：回落当前停点，
-      // 不能让深链绕过“确认并进入下一步”。
+      // 不能让深链绕过“下一步”。
       stage = clampStageToFrontier({
         stage,
         currentStage: frontierStage,
@@ -1333,7 +1333,7 @@ export default function WorkflowPanel() {
 
   /**
    * 阶段门禁：frontierStage 是用户已确认到达的停点，其后的阶段必须等当前阶段
-   * 点「确认并进入下一步」后才解锁。停点为 init/null 或停在被关闭阶段时由
+   * 点「下一步」后才解锁。停点为 init/null 或停在被关闭阶段时由
    * deriveFrontierStage 归一，不再 fail-open。
    */
   const isStageLocked = (stage: string) => stageOrder.includes(stage) && !isStageAccessible({
@@ -1349,7 +1349,7 @@ export default function WorkflowPanel() {
     if (status === 'running') return `请等待「${name}」阶段执行完成`;
     if (status === 'pending') return `请先完成「${name}」阶段`;
     if (status === 'error' || status === 'stopped') return `请先处理「${name}」阶段的失败或停止状态`;
-    return `请先在「${name}」阶段点击「确认并进入下一步」`;
+    return `请先在「${name}」阶段点击「下一步」`;
   };
 
   const notifyStageLocked = (stage: string) => {
@@ -1991,7 +1991,7 @@ export default function WorkflowPanel() {
           return;
         }
         if (autoModeRef.current) {
-          // 自动模式（一键生成 / 自动托管）：completed/waiting/reconfirm 均自动确认并进入下一步，
+          // 自动模式（一键生成 / 自动托管）：completed/waiting/reconfirm 均自动确认并推进，
           // 不在等待确认停点停下；/continue 被拒（产物不完整/缺失输入等）时停下并提示。
           const autoAction = decideAutoAdvance({ autoMode: true, status: stageStatus });
           if (autoAction !== 'continue') {
@@ -2021,7 +2021,7 @@ export default function WorkflowPanel() {
           setIsRunning(false);
           return;
         }
-        // 手动模式：completed / waiting 停在确认停点，等用户点击「确认并进入下一步」
+        // 手动模式：completed / waiting 停在确认停点，等用户点击「下一步」
         if (stageStatus === 'completed' || stageStatus === 'session_completed') {
           commitStageState(token, stageId, { status: 'completed' });
           commitSessionView(token, { activeStage: stageId });
@@ -2071,7 +2071,7 @@ export default function WorkflowPanel() {
     setScriptConfirmStage(null);
     // 本函数是一条新执行链的起点：在此取一次归属令牌贯穿全程（design D9）
     const token = currentToken();
-    // 点击「确认并进入下一步」= 明确要继续：清除历史停止标记（否则 runStage 会直接抛 Stopped）
+    // 点击「下一步」= 明确要继续：清除历史停止标记（否则 runStage 会直接抛 Stopped）
     stoppedRef.current = false;
     chainRunningRef.current = true;
     setIsRunning(true);
@@ -2226,7 +2226,7 @@ export default function WorkflowPanel() {
               });
               commitSessionView(token, { currentStage: nextStage, activeStage: nextStage });
               if (nextAction === 'continue') {
-                // 自动托管：等待确认停点自动确认并进入下一步（/continue 被拒时由 autoContinueStage 提示并停链）
+                // 自动托管：等待确认停点自动点击「下一步」（/continue 被拒时由 autoContinueStage 提示并停链）
                 if (!(await autoContinueStage(nextStage))) break;
                 continue;
               }
@@ -3167,10 +3167,10 @@ export default function WorkflowPanel() {
     // 失败阶段的缺失清单投影到来源/消费阶段的条目卡片（标红 + 前往处理）
     const flaggedByStage = flagsFromMissingInputs(stageStates);
 
-    // 后续阶段「真正执行过」才隐藏「确认并进入下一步」；waiting/stopped 为可重做的中间态
+    // 后续阶段「真正执行过」才隐藏「下一步」；waiting/stopped 为可重做的中间态
     // （如后端暂停/手动停止保留的现场），不应使当前阶段的确认按钮消失。
     // 停点之后的阶段尚未被用户确认进入：即使残留 completed/error（如上一轮旧产物），
-    // 也不得算作已推进，否则分镜执行中刷新会把「确认并进入下一步」误隐藏。
+    // 也不得算作已推进，否则分镜执行中刷新会把「下一步」误隐藏。
     const downstreamStage = deriveDownstreamStage({
       stageOrder,
       activeStage,
@@ -3220,7 +3220,7 @@ export default function WorkflowPanel() {
     }
 
     // 计算后续阶段是否已开始（剧本、分镜阶段）
-    // 视频阶段仍有待生成/失败片段时不得出现“确认并进入下一步”（否则会跳过视频直接进后期）；
+    // 视频阶段仍有待生成/失败片段时不得出现“下一步”（否则会跳过视频直接进后期）；
     // 应只保留“继续生成/开始生成”和“重新生成”。
     const showConfirm = !hasSubsequentExecution && !(activeStage === 'video_generation' && hasPendingItems);
     const hasNextStageStarted = hasSubsequentExecution;
@@ -3488,7 +3488,7 @@ export default function WorkflowPanel() {
                 }}
                 className="rounded-xl bg-blue-600 px-6 py-2.5 text-sm font-bold text-white shadow-md transition-colors hover:bg-blue-700"
               >
-                确认并进入下一步
+                下一步
               </button>
             </div>
           </div>

@@ -341,7 +341,7 @@ export default function PromptRewriteStage({
           showConfirm={showConfirm}
           confirmDisabled={!stagesReady || !quality.canContinue}
           confirmDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : confirmDisabledReason}
-          confirmLabel="确认改写结果并进入下一步"
+          confirmLabel="下一步"
           isRunning={isRunning}
           executeDisabled={!stagesReady}
           executeDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
@@ -494,7 +494,7 @@ export default function PromptRewriteStage({
         showConfirm={showConfirm}
         confirmDisabled={!stagesReady || !quality.canContinue}
         confirmDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : confirmDisabledReason}
-        confirmLabel="确认改写结果并进入下一步"
+        confirmLabel="下一步"
         isRunning={isRunning}
         executeDisabled={!stagesReady}
         executeDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}

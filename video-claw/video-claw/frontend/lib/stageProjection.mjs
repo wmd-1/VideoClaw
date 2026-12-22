@@ -49,7 +49,7 @@ export function deriveDownstreamStage({
 
 /**
  * 阶段是否可进入：停点及其之前的阶段可进入，停点之后的阶段必须等待
- * 用户在当前阶段点“确认并进入下一步”。currentStage 未知时按 fail-closed 处理，
+ * 用户在当前阶段点“下一步”。currentStage 未知时按 fail-closed 处理，
  * 只放行第一个启用阶段；调用方应优先传入 deriveFrontierStage 的结果。
  */
 export function isStageAccessible({

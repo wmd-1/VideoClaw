@@ -135,7 +135,7 @@ test('completed, running and error downstream stages are treated as started', ()
 
 test('downstream statuses beyond the current stop point are not treated as advanced', () => {
   // 分镜正在执行/等待确认时，后处理阶段即使残留 completed 也不得显示“后续已推进”，
-  // 否则分镜阶段的「确认并进入下一步」会被误隐藏。
+  // 否则分镜阶段的「下一步」会被误隐藏。
   assert.equal(
     deriveDownstreamStage({
       stageOrder: ORDER,

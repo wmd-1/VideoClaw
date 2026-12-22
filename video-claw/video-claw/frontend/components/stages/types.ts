@@ -67,7 +67,7 @@ export interface StageViewProps {
   staleFinalVideos?: boolean;
   /** 显式重跑指定集的分镜（只能由用户点击触发，保存剧本不会自动调用） */
   onRegenerateStoryboardEpisodes?: (episodes: number[]) => void;
-  /** 是否显示"确认并进入下一步"按钮（后续阶段已执行过时为 false） */
+  /** 是否显示"下一步"按钮（后续阶段已执行过时为 false） */
   showConfirm?: boolean;
   /** 阶段列表是否已就绪；false 时确认/执行/重做入口必须禁用。 */
   stagesReady?: boolean;

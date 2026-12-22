@@ -768,7 +768,7 @@ export default function TopBar({
                 <button
                   onClick={() => onStageClick(stage.id)}
                   disabled={locked}
-                  title={locked ? (lockedStageTitle || '请先完成上一阶段并点击「确认并进入下一步」') : undefined}
+                  title={locked ? (lockedStageTitle || '请先完成上一阶段并点击「下一步」') : undefined}
                   className={clsx(
                     'flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all whitespace-nowrap flex-shrink-0',
                     locked

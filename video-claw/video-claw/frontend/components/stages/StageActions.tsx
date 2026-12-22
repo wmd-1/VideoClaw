@@ -29,7 +29,7 @@ interface StageActionsProps {
   hasPendingItems?: boolean;
   /** 后续阶段是否已开始（用于剧本阶段） */
   hasNextStageStarted?: boolean;
-  /** 是否显示"确认并进入下一步"按钮（后续阶段已执行过时隐藏） */
+  /** 是否显示"下一步"按钮（后续阶段已执行过时隐藏） */
   showConfirm?: boolean;
   /**
    * 后端阶段状态为 reconfirm：产物已完成但上游输入已变。
@@ -73,7 +73,7 @@ export default function StageActions({
   executeDisabledReason = '',
   regenerateDisabled = false,
   regenerateDisabledReason = '',
-  confirmLabel = '确认并进入下一步',
+  confirmLabel = '下一步',
   actionsSlot = null,
   progress = null,
 }: StageActionsProps) {
@@ -97,7 +97,7 @@ export default function StageActions({
   const showActions = status === 'waiting' || status === 'running' || status === 'completed' || status === 'stopped';
   // 保存选项：在 waiting、completed 和 stopped 状态下都显示
   const showSaveSelections = onSaveSelections && (status === 'waiting' || status === 'completed' || status === 'stopped');
-  // "确认并进入下一步"在 showConfirm=true 且 waiting/running/completed 时显示（stopped 状态不显示确认）
+  // "下一步"在 showConfirm=true 且 waiting/running/completed 时显示（stopped 状态不显示确认）
   const showConfirmBtn = showConfirm && (status === 'waiting' || status === 'running' || status === 'completed');
   const progressDone = progress ? Math.min(progress.done, progress.total) : 0;
   const progressPct = progress && progress.total > 0
