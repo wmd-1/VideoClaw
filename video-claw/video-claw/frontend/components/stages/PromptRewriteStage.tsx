@@ -132,6 +132,9 @@ export default function PromptRewriteStage({
   showConfirm,
   isRunning,
   isAdmin = false,
+  autoMode = false,
+  actionsSlot,
+  itemProgress,
   stagesReady = true,
   onNavigateStage,
 }: StageViewProps) {
@@ -159,7 +162,8 @@ export default function PromptRewriteStage({
           ? '尚无有意义的改写产物'
           : '';
   const handleConfirm = (options?: { allowFailedItems?: boolean }) => {
-    if (quality.hasFailedItems && !options?.allowFailedItems) {
+    // 自动托管/一键生成：失败条目视为已授权自动接受继续，不弹二次确认窗（手动模式仍弹）
+    if (quality.hasFailedItems && !options?.allowFailedItems && !autoMode) {
       setShowFailedConfirm(true);
       return;
     }
@@ -331,11 +335,13 @@ export default function PromptRewriteStage({
           onExecute={onExecute}
           onRegenerateStage={onRegenerateStage}
           stageId="prompt_rewrite"
+          actionsSlot={actionsSlot}
+          progress={itemProgress}
           hasPendingItems={quality.hasMissingItems || quality.hasIncompleteItems || quality.hasFailedItems}
           showConfirm={showConfirm}
           confirmDisabled={!stagesReady || !quality.canContinue}
           confirmDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : confirmDisabledReason}
-          confirmLabel="确认改写结果并继续"
+          confirmLabel="确认改写结果并进入下一步"
           isRunning={isRunning}
           executeDisabled={!stagesReady}
           executeDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
@@ -482,11 +488,13 @@ export default function PromptRewriteStage({
         onExecute={onExecute}
         onRegenerateStage={onRegenerateStage}
         stageId="prompt_rewrite"
+        actionsSlot={actionsSlot}
+        progress={itemProgress}
         hasPendingItems={quality.hasMissingItems || quality.hasIncompleteItems || quality.hasFailedItems}
         showConfirm={showConfirm}
         confirmDisabled={!stagesReady || !quality.canContinue}
         confirmDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : confirmDisabledReason}
-        confirmLabel="确认改写结果并继续"
+        confirmLabel="确认改写结果并进入下一步"
         isRunning={isRunning}
         executeDisabled={!stagesReady}
         executeDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}

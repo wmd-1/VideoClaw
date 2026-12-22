@@ -246,7 +246,7 @@ function LoglineSummaryBar({ logline }: { logline: LoglineData }) {
   );
 }
 
-export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, scriptSource, onUpdateArtifact, onArtifactMutated, showConfirm, isRunning, hasPendingItems, hasNextStageStarted, staleStoryboardEpisodes, staleFinalVideos, onRegenerateStoryboardEpisodes, scriptLocked = false, castReparse = null, castReparseReady = true, castSuggestions = [], castPollPaused = false, isAdmin = false, stagesReady = true }: StageViewProps) {
+export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, scriptSource, onUpdateArtifact, onArtifactMutated, showConfirm, isRunning, hasPendingItems, hasNextStageStarted, staleStoryboardEpisodes, staleFinalVideos, onRegenerateStoryboardEpisodes, scriptLocked = false, castReparse = null, castReparseReady = true, castSuggestions = [], castPollPaused = false, isAdmin = false, actionsSlot, itemProgress, stagesReady = true }: StageViewProps) {
   const data = (state.artifact || {}) as ScriptData;
 
   const isLoglinePhase = data.phase === 'logline_selection' || data.phase === 'logline_confirm' || data.phase === 'mode_selection';
@@ -1774,6 +1774,8 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
           onRegenerateStage={onRegenerateStage}
           allowRegenerate={!isUploadMode}
           stageId="script_generation"
+          actionsSlot={actionsSlot}
+          progress={itemProgress}
           // 上传导入是整阶段原子完成；completed 不存在失败集补跑场景，失败只落在 error/stopped。
           hasPendingItems={isUploadMode ? false : hasPendingItems}
           hasNextStageStarted={hasNextStageStarted}

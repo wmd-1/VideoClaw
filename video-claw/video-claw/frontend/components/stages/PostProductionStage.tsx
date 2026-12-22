@@ -31,7 +31,7 @@ interface ClipStatItem {
   duration?: number | string;
 }
 
-export default function PostProductionStage({ state, onConfirm, onIntervene, onExecute, onRegenerateStage, isRunning, hasPendingItems, hasNextStageStarted, artifacts, scriptArtifact, isAdmin = false, stagesReady = true }: StageViewProps) {
+export default function PostProductionStage({ state, onConfirm, onIntervene, onExecute, onRegenerateStage, isRunning, hasPendingItems, hasNextStageStarted, artifacts, scriptArtifact, isAdmin = false, actionsSlot, itemProgress, stagesReady = true }: StageViewProps) {
   // 提取最终视频列表
   const artifact = state.artifact as PostProductionArtifact | undefined;
   const finalVideos: FinalVideoItem[] = artifact?.final_videos || [];
@@ -179,6 +179,8 @@ export default function PostProductionStage({ state, onConfirm, onIntervene, onE
         onExecute={onExecute}
         onRegenerateStage={onRegenerateStage}
         stageId="post_production"
+        actionsSlot={actionsSlot}
+        progress={itemProgress}
         hasPendingItems={hasPendingItems}
         hasNextStageStarted={hasNextStageStarted}
         isRunning={isRunning}

@@ -646,7 +646,7 @@ function ClipRow({
 }
 
 /* ─── 主组件 ─── */
-export default function VideoStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, onUpdateArtifact, onArtifactMutated, onSaveSelections, showConfirm, isRunning, referenceArtifact, hasPendingItems, hasNextStageStarted, scriptArtifact, flaggedItems, dispatchNotice, onNavigateStage, artifacts, videoGenerationMode, isAdmin = false, stagesReady = true }: StageViewProps) {
+export default function VideoStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, onUpdateArtifact, onArtifactMutated, onSaveSelections, showConfirm, isRunning, referenceArtifact, hasPendingItems, hasNextStageStarted, scriptArtifact, flaggedItems, dispatchNotice, onNavigateStage, artifacts, videoGenerationMode, isAdmin = false, actionsSlot, itemProgress, stagesReady = true }: StageViewProps) {
   const artifact = (state.artifact ?? {}) as VideoStageArtifact;
   // 提取剧集标题映射
   const episodeTitleMap = React.useMemo(() => {
@@ -1043,6 +1043,8 @@ export default function VideoStage({ state, sessionId, onConfirm, onIntervene, o
         onExecute={onExecute}
         onRegenerateStage={onRegenerateStage}
         stageId="video_generation"
+        actionsSlot={actionsSlot}
+        progress={itemProgress}
         hasPendingItems={hasPendingItems}
         hasNextStageStarted={hasNextStageStarted}
         isRunning={isRunning}

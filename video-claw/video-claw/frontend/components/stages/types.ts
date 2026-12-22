@@ -67,7 +67,7 @@ export interface StageViewProps {
   staleFinalVideos?: boolean;
   /** 显式重跑指定集的分镜（只能由用户点击触发，保存剧本不会自动调用） */
   onRegenerateStoryboardEpisodes?: (episodes: number[]) => void;
-  /** 是否显示"确认并继续"按钮（后续阶段已执行过时为 false） */
+  /** 是否显示"确认并进入下一步"按钮（后续阶段已执行过时为 false） */
   showConfirm?: boolean;
   /** 阶段列表是否已就绪；false 时确认/执行/重做入口必须禁用。 */
   stagesReady?: boolean;
@@ -101,4 +101,10 @@ export interface StageViewProps {
   castPollPaused?: boolean;
   /** 是否管理员身份：普通成员不展示原始错误原文（仅保留中性文案） */
   isAdmin?: boolean;
+  /** 是否自动托管/一键生成自动模式（影响确认弹窗与自动推进） */
+  autoMode?: boolean;
+  /** 顶部操作栏挂载容器（WorkflowPanel 提供；StageActions 通过 portal 固定到顶部） */
+  actionsSlot?: HTMLElement | null;
+  /** 当前阶段条目进度（已完成 X / 总数 Y） */
+  itemProgress?: { done: number; total: number; failed?: number } | null;
 }

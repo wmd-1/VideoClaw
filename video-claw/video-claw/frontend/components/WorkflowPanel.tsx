@@ -43,7 +43,9 @@ import { clampStageToFrontier, deriveDownstreamStage, deriveFrontierStage, isPen
 import { evaluateVideoGate } from '@/lib/videoGate.mjs';
 import { buildWorkflowUrl } from '@/lib/workflowUrl.mjs';
 import { useIdentity } from '@/lib/identityGuard';
-import { userVisibleError } from '@/lib/userFacingError.mjs';
+import { userVisibleError, userVisibleOperationError } from '@/lib/userFacingError.mjs';
+import { decideAutoAdvance, shouldAutoResumeStage } from '@/lib/autoAdvance.mjs';
+import { computeStageItemProgress } from '@/lib/stageProgress.mjs';
 import {
   ScriptStage,
   CharacterStage,
@@ -406,6 +408,8 @@ export default function WorkflowPanel() {
   const [dispatchNotice, setDispatchNotice] = useState('');
   const [dispatchAlertOpen, setDispatchAlertOpen] = useState(false);
   const [operationNotice, setOperationNotice] = useState('');
+  // 顶部阶段操作栏挂载容器（TopBar 下方、横幅上方）；StageActions 通过 portal 渲染到这里
+  const [actionsSlot, setActionsSlot] = useState<HTMLDivElement | null>(null);
   const [videoGate, setVideoGate] = useState<{
     reason: VideoGateReason;
     limit: number;
@@ -504,6 +508,11 @@ export default function WorkflowPanel() {
   const abortRef = useRef<AbortController | null>(null);
   const stoppedRef = useRef(false);
   const autoModeRef = useRef(autoMode);
+  // 自动续跑防死循环：记录上次已尝试自动确认的停点（sid:stage:status）
+  const autoResumeTriedRef = useRef('');
+  // 自动续跑暂停标记：用户点击「停止」或自动续跑被后端拒绝后置真，
+  // 直到用户重新开启自动托管或显式继续/确认/重做才解除（防止自动续跑撤销停止）。
+  const autoResumeBlockedRef = useRef(false);
   const modelSaveSeqRef = useRef(0);
   const pollRef = useRef<Set<string>>(new Set());
   // 会话归属真源：sid + 装载代数。任何会话态写入都要带上链启动时的令牌。
@@ -877,6 +886,8 @@ export default function WorkflowPanel() {
     setActiveStage(null);
     setIsRunning(false);
     stoppedRef.current = false;
+    autoResumeTriedRef.current = '';
+    autoResumeBlockedRef.current = false;
     // 会话切换/回首页时清除乐观前沿，避免把上一会话的确认意图带到新会话。
     pendingFrontierRef.current = null;
     // 载入态必须一并清除：离开会话时，在途的 resume 会因令牌失效静默退出而不清这两个标志，
@@ -1338,7 +1349,7 @@ export default function WorkflowPanel() {
     if (status === 'running') return `请等待「${name}」阶段执行完成`;
     if (status === 'pending') return `请先完成「${name}」阶段`;
     if (status === 'error' || status === 'stopped') return `请先处理「${name}」阶段的失败或停止状态`;
-    return `请先在「${name}」阶段点击「确认并继续」`;
+    return `请先在「${name}」阶段点击「确认并进入下一步」`;
   };
 
   const notifyStageLocked = (stage: string) => {
@@ -1485,6 +1496,12 @@ export default function WorkflowPanel() {
     // 令牌在**点击时**捕获：异步回调不能读回调时的归属（design D9）
     const token = currentToken();
     stoppedRef.current = true;
+    // 用户主动停止：暂停自动续跑（直到用户重新开启自动托管或显式继续/确认/重做），
+    // 否则权威重同步回 waiting/completed 后会被自动续跑重新拉起
+    autoResumeBlockedRef.current = true;
+    if (autoModeRef.current) {
+      setOperationNotice('已停止，自动续跑已暂停：处理后请重新开启自动托管或手动点击确认');
+    }
     // 1. 断开前端 SSE 流
     if (abortRef.current) {
       abortRef.current.abort();
@@ -1834,6 +1851,33 @@ export default function WorkflowPanel() {
   };
 
   // ── 启动新项目 ──
+  /**
+   * 自动托管 / 一键生成：对可自动推进的阶段调用 /continue。
+   * 自动模式视为已授权「接受失败条目继续」（否则改写阶段有失败条目会永久停链）；
+   * 后端仍会校验产物完整性/缺失输入，被拒时返回 ok=false 与可读原因。
+   */
+  const requestAutoContinue = async (
+    sid: string,
+    targetStage: string,
+  ): Promise<{ ok: boolean; statusMap?: Record<string, string>; message?: string }> => {
+    try {
+      const cont = await continueWorkflow(sid, targetStage, { allowFailedItems: true });
+      if (cont.status !== 'ready' && cont.status !== 'completed') {
+        return {
+          ok: false,
+          statusMap: cont.status_map,
+          message: cont.message || cont.openclaw || '当前状态不允许继续，请检查会话状态。',
+        };
+      }
+      return { ok: true, statusMap: cont.status_map };
+    } catch (error) {
+      return {
+        ok: false,
+        message: (error instanceof Error ? error.message : '') || '确认阶段失败',
+      };
+    }
+  };
+
   const handleStartProject = async (params: ProjectParams, autoOverride?: boolean) => {
     if (chainRunningRef.current) return;
     const useAutoMode = autoOverride !== undefined ? autoOverride : autoMode;
@@ -1946,26 +1990,44 @@ export default function WorkflowPanel() {
           setIsRunning(false);
           return;
         }
+        if (autoModeRef.current) {
+          // 自动模式（一键生成 / 自动托管）：completed/waiting/reconfirm 均自动确认并继续，
+          // 不在等待确认停点停下；/continue 被拒（产物不完整/缺失输入等）时停下并提示。
+          const autoAction = decideAutoAdvance({ autoMode: true, status: stageStatus });
+          if (autoAction !== 'continue') {
+            setIsRunning(false);
+            return;
+          }
+          const cont = await requestAutoContinue(result.session_id, stageId);
+          if (!cont.ok) {
+            const message = userVisibleOperationError(cont.message || '当前状态不允许继续，请检查会话状态。', isAdmin);
+            autoResumeBlockedRef.current = true;
+            commitStageState(token, stageId, {
+              status: stageStatus === 'completed' || stageStatus === 'session_completed' ? 'completed' : 'waiting',
+              reconfirm: stageStatus === 'reconfirm',
+              error: message,
+            });
+            commitSessionView(token, { currentStage: stageId, activeStage: stageId });
+            setOperationNotice(`${message}（自动续跑已暂停：处理后请重新开启自动托管或手动点击确认）`);
+            setIsRunning(false);
+            return;
+          }
+          commitStageState(token, stageId, { status: 'completed', reconfirm: false, progressMessage: '已自动确认', error: null });
+          commitSessionView(token, { globalStatusMap: cont.statusMap || status.status || {} });
+          continue;
+        }
         if (!isStageSettled(stageStatus)) {
           // 停止/失败/未确认：结束执行链，不得推进下一阶段
           setIsRunning(false);
           return;
         }
-        // waiting: 等待用户介入（如选择角色/图片），不能自动 continue
-        // completed: 阶段完成，等待确认进入下一阶段
+        // 手动模式：completed / waiting 停在确认停点，等用户点击「确认并进入下一步」
         if (stageStatus === 'completed' || stageStatus === 'session_completed') {
-          if (autoModeRef.current) {
-            // 代理模式：自动确认并继续（带上刚完成的阶段，只确认该阶段）
-            await continueWorkflow(result.session_id, stageId);
-            commitStageState(token, stageId, { status: 'completed', progressMessage: '已自动确认' });
-          } else {
-            commitStageState(token, stageId, { status: 'completed' });
-            commitSessionView(token, { activeStage: stageId });
-            setIsRunning(false);
-            return;
-          }
+          commitStageState(token, stageId, { status: 'completed' });
+          commitSessionView(token, { activeStage: stageId });
+          setIsRunning(false);
+          return;
         } else if (stageStatus === 'waiting') {
-          // 用户需要介入，停止自动执行
           commitStageState(token, stageId, { status: 'waiting' });
           commitSessionView(token, { activeStage: stageId });
           setIsRunning(false);
@@ -1989,6 +2051,7 @@ export default function WorkflowPanel() {
     stageId: string,
     scriptConfirmed = false,
     options?: { allowFailedItems?: boolean },
+    focusStage = false,
   ) => {
     if (!sessionId || chainRunningRef.current) return;
     if (!stagesReady) {
@@ -2012,11 +2075,15 @@ export default function WorkflowPanel() {
     stoppedRef.current = false;
     chainRunningRef.current = true;
     setIsRunning(true);
+    // 自动续跑由前沿阶段触发（即使当前正在浏览上游阶段）：把视图切回正在确认的前沿阶段
+    if (focusStage) applyStageNavigation(stageId);
 
     try {
       // 确认作用于当前查看的阶段（openspec: script-manual-edit-resync）：
       // 剧本变更会把 current_stage 归位到剧本，从其它阶段点确认时不能被它误伤
-      const result = await continueWorkflow(sessionId, stageId, options);
+      // 自动模式下视为已授权「接受失败条目继续」，避免改写阶段失败条目把自动链卡在确认入口
+      const confirmOptions = autoModeRef.current ? { ...(options || {}), allowFailedItems: true } : options;
+      const result = await continueWorkflow(sessionId, stageId, confirmOptions);
       // await 期间可能已切走会话：迟到响应不得写当前会话的视图或乐观标记。
       if (!owns(token)) return;
       // 后端拒绝继续（阶段还在执行、或状态不允许）时不得本地谎报“已确认”，也不得接着跑后续阶段
@@ -2026,6 +2093,10 @@ export default function WorkflowPanel() {
         await resyncSessionView(token, sessionId, { statusMap: result.status_map, refreshArtifacts: true });
         // 拒绝原因必须对用户可见（如“需要先生成分镜图”），否则界面只表现为点击无反应
         commitStageState(token, stageId, { error: message });
+        if (autoModeRef.current) {
+          autoResumeBlockedRef.current = true;
+          setOperationNotice(`${userVisibleOperationError(message, isAdmin)}（自动续跑已暂停：处理后请重新开启自动托管或手动点击确认）`);
+        }
         return;
       }
       commitStageState(token, stageId, { status: 'completed', reconfirm: false, progressMessage: '已确认', error: null });
@@ -2113,17 +2184,18 @@ export default function WorkflowPanel() {
         }
 
         let statusMap: Record<string, string> = { ...(result.status_map || {}) };
-        const autoContinueCompleted = async (completedStage: string): Promise<boolean> => {
-          const cont = await continueWorkflow(sessionId, completedStage);
-          if (cont.status !== 'ready' && cont.status !== 'completed') {
-            const message = cont.message || cont.openclaw || '当前状态不允许继续，请检查会话状态。';
-            commitStageState(token, completedStage, { error: message });
-            setOperationNotice(message);
+        const autoContinueStage = async (targetStage: string): Promise<boolean> => {
+          const cont = await requestAutoContinue(sessionId, targetStage);
+          if (!cont.ok) {
+            const message = userVisibleOperationError(cont.message || '当前状态不允许继续，请检查会话状态。', isAdmin);
+            autoResumeBlockedRef.current = true;
+            commitStageState(token, targetStage, { error: message });
+            setOperationNotice(`${message}（自动续跑已暂停：处理后请重新开启自动托管或手动点击确认）`);
             return false;
           }
-          commitStageState(token, completedStage, { status: 'completed', reconfirm: false, progressMessage: '已自动确认' });
-          commitSessionView(token, { completedStages: prev => [...prev, completedStage], currentStage: completedStage });
-          statusMap = { ...(cont.status_map || statusMap) };
+          commitStageState(token, targetStage, { status: 'completed', reconfirm: false, progressMessage: '已自动确认', error: null });
+          commitSessionView(token, { completedStages: prev => [...prev, targetStage], currentStage: targetStage });
+          statusMap = { ...(cont.statusMap || statusMap) };
           return true;
         };
 
@@ -2131,8 +2203,9 @@ export default function WorkflowPanel() {
           if (stoppedRef.current) break;
           const nextStage = stageOrder[i];
           const nextStatus = statusMap[nextStage];
+          const nextAction = decideAutoAdvance({ autoMode: autoModeRef.current, status: nextStatus });
 
-          // 自动链只可继续已执行完成的阶段；reconfirm 必须停下等用户确认。
+          // 手动模式下阶段停点（completed/waiting/reconfirm）等用户确认；自动模式由 nextAction 判定自动继续。
           // waiting 需区分“执行后需要用户介入”与“未执行阶段仅有占位条目”（如分镜同步预建的
           // 视频占位片段）：后者不是等待确认，自动链应继续执行该阶段而不是提示“需要用户确认”。
           let placeholderWaiting = false;
@@ -2152,6 +2225,11 @@ export default function WorkflowPanel() {
                 reconfirm: nextStatus === 'reconfirm',
               });
               commitSessionView(token, { currentStage: nextStage, activeStage: nextStage });
+              if (nextAction === 'continue') {
+                // 自动托管：等待确认停点自动确认并继续（/continue 被拒时由 autoContinueStage 提示并停链）
+                if (!(await autoContinueStage(nextStage))) break;
+                continue;
+              }
               setOperationNotice(
                 nextStatus === 'reconfirm'
                   ? `阶段 ${nextStage} 需要重新确认，自动链已停止。`
@@ -2172,12 +2250,12 @@ export default function WorkflowPanel() {
             break;
           }
           if (nextStatus === 'completed' || nextStatus === 'session_completed') {
-            if (!autoModeRef.current) {
+            if (nextAction !== 'continue') {
               commitStageState(token, nextStage, { status: 'completed' });
               commitSessionView(token, { completedStages: prev => [...prev, nextStage], currentStage: nextStage, activeStage: nextStage });
               break;
             }
-            if (!(await autoContinueCompleted(nextStage))) break;
+            if (!(await autoContinueStage(nextStage))) break;
             continue;
           }
 
@@ -2189,30 +2267,40 @@ export default function WorkflowPanel() {
           commitSessionView(token, { globalStatusMap: status.status || {} });
           statusMap = { ...(status.status || {}) };
           const nStageStatus = statusMap[nextStage];
+          const nStageAction = decideAutoAdvance({ autoMode: autoModeRef.current, status: nStageStatus });
           if (isStageStillRunning(nStageStatus)) {
             // 未确认终态：不得再启动后续阶段（避免同一会话并行链）
             commitStageState(token, nextStage, { status: 'running' });
             pollForCompletion(sessionId, nextStage);
             break;
           }
+          if (nStageStatus === 'reconfirm') {
+            commitStageState(token, nextStage, { status: 'waiting', reconfirm: true });
+            commitSessionView(token, { currentStage: nextStage, activeStage: nextStage });
+            if (nStageAction === 'continue' && (await autoContinueStage(nextStage))) continue;
+            setOperationNotice(`阶段 ${nextStage} 需要重新确认，自动链已停止。`);
+            break;
+          }
           if (!isStageSettled(nStageStatus)) {
             // 停止/失败/未确认：终止执行链
             break;
           }
-          // waiting: 等待用户介入（如选择角色/图片），不能自动 continue
-          // completed: 阶段完成，等待确认进入下一阶段，可以自动 continue
           if (nStageStatus === 'completed' || nStageStatus === 'session_completed') {
-            if (autoModeRef.current) {
-              if (!(await autoContinueCompleted(nextStage))) break;
-            } else {
-              commitStageState(token, nextStage, { status: 'completed' });
-              commitSessionView(token, { completedStages: prev => [...prev, nextStage], currentStage: nextStage, activeStage: nextStage });
-              break;
+            if (nStageAction === 'continue') {
+              if (!(await autoContinueStage(nextStage))) break;
+              continue;
             }
-          } else if (nStageStatus === 'waiting') {
-            // 用户需要介入，停止自动执行
+            commitStageState(token, nextStage, { status: 'completed' });
+            commitSessionView(token, { completedStages: prev => [...prev, nextStage], currentStage: nextStage, activeStage: nextStage });
+            break;
+          }
+          if (nStageStatus === 'waiting') {
             commitStageState(token, nextStage, { status: 'waiting' });
             commitSessionView(token, { currentStage: nextStage, activeStage: nextStage });
+            if (nStageAction === 'continue') {
+              if (!(await autoContinueStage(nextStage))) break;
+              continue;
+            }
             break;
           }
         }
@@ -2234,6 +2322,10 @@ export default function WorkflowPanel() {
         console.error('Continue error:', error);
         const message = (error as Error).message || '确认阶段失败';
         commitStageState(token, stageId, { error: message, progressMessage: '确认失败' });
+        if (autoModeRef.current) {
+          autoResumeBlockedRef.current = true;
+          setOperationNotice(`${userVisibleOperationError(message, isAdmin)}（自动续跑已暂停：处理后请重新开启自动托管或手动点击确认）`);
+        }
         // 确认请求失败（4xx/5xx）后同样拉一次后端事实，避免视图停在“已确认/执行中”的本地猜侧
         await resyncSessionView(token, sessionId, { refreshArtifacts: true });
       }
@@ -2246,8 +2338,52 @@ export default function WorkflowPanel() {
   // 供 StageViewProps.onConfirm 直接引用：经 useCallback 包装，避免渲染期箭头
   // 引用读取 ref 的处理器（react-hooks/refs）
   const onConfirmActiveStage = useCallback((options?: { allowFailedItems?: boolean }) => {
-    if (activeStage) void handleConfirmStage(activeStage, false, options);
-  }, [activeStage, handleConfirmStage]);
+    if (!activeStage) return;
+    // 仅当前沿阶段被显式确认时才解除自动续跑暂停；暂停期间浏览上游并点击上游确认不得解除前沿的暂停保护
+    if (activeStage === frontierStage) {
+      autoResumeBlockedRef.current = false;
+      autoResumeTriedRef.current = '';
+    }
+    void handleConfirmStage(activeStage, false, options);
+  }, [activeStage, frontierStage, handleConfirmStage]);
+
+  // 顶部开关切换自动托管：重置防重标记；开启时解除停止/拒绝暂停的续跑标记（用户意图恢复托管）。
+  // 实际续跑由下方响应式统一入口接管（开启时阶段若在 running/轮询中，会在轮询落到终态后自动续跑）。
+  const handleAutoModeToggle = useCallback((nextAutoMode: boolean) => {
+    autoResumeTriedRef.current = '';
+    if (nextAutoMode) autoResumeBlockedRef.current = false;
+    handleAutoModeChange(nextAutoMode);
+  }, [handleAutoModeChange]);
+
+  // 自动托管 / 一键生成的统一续跑入口：自动链结束、轮询终态回填、流中断同步或切换开关后，
+  // 以「当前前沿阶段」为准（用户切看上游阶段也不会让自动链凭空停下，续跑时把视图切回前沿）；
+  // 用户点击停止或自动续跑被拒后 autoResumeBlockedRef 置真，禁止自动续跑撤销用户意图。
+  useEffect(() => {
+    if (!autoMode || !sessionId || !stagesReady || !frontierStage) return;
+    if (sessionLoading || isRunning || chainRunningRef.current) return;
+    const stageState = stageStates[frontierStage];
+    const status = stageState?.status;
+    if (status !== 'waiting' && status !== 'completed') {
+      autoResumeTriedRef.current = '';
+      return;
+    }
+    const resumeKey = `${sessionId}:${frontierStage}:${status}`;
+    const allowed = shouldAutoResumeStage({
+      autoMode,
+      frontierStage,
+      stageStatus: status,
+      isRunning,
+      chainRunning: chainRunningRef.current,
+      locked: isStageLocked(frontierStage),
+      userStopped: autoResumeBlockedRef.current,
+      triedKey: autoResumeTriedRef.current,
+      resumeKey,
+      isLastCompleted: status === 'completed' && stageOrder[stageOrder.length - 1] === frontierStage,
+    });
+    if (!allowed) return;
+    autoResumeTriedRef.current = resumeKey;
+    void handleConfirmStage(frontierStage, true, undefined, true);
+  }, [autoMode, sessionId, stagesReady, frontierStage, stageStates, isRunning, sessionLoading, stageOrder, handleConfirmStage]);
 
   // ── 用户介入修改 ──
   const handleIntervene = async (stageId: string, modifications: Record<string, unknown>) => {
@@ -2268,6 +2404,8 @@ export default function WorkflowPanel() {
     // 前端随后同步前移。一刀切门禁会挡住这个合法入口。
     // 条目级重试/修订同样是一条新执行链：清除历史停止标记，避免 runStage 首行直接 Stopped。
     stoppedRef.current = false;
+    autoResumeBlockedRef.current = false;
+    autoResumeTriedRef.current = '';
     // 介入同样是一条执行链的起点：链内写入均用本令牌（design D9）
     const token = currentToken();
     const isBackgroundItemRegeneration =
@@ -2684,6 +2822,8 @@ export default function WorkflowPanel() {
     }
     const token = currentToken();
     stoppedRef.current = false;
+    autoResumeBlockedRef.current = false;
+    autoResumeTriedRef.current = '';
     chainRunningRef.current = true;
     setIsRunning(true);
     commitStageState(token, stageId, {
@@ -2770,6 +2910,8 @@ export default function WorkflowPanel() {
     // 重生成的链起点：此令牌贯穿 getArtifact / runStage / getProjectStatus 后的全部写入（design D9）
     const token = currentToken();
     stoppedRef.current = false;
+    autoResumeBlockedRef.current = false;
+    autoResumeTriedRef.current = '';
     chainRunningRef.current = true;
     setIsRunning(true);
 
@@ -3092,6 +3234,12 @@ export default function WorkflowPanel() {
     const scriptArtifact = (activeStage === 'storyboard' || activeStage === 'reference_generation' || activeStage === 'video_generation' || activeStage === 'post_production')
       ? stageStates['script_generation']?.artifact
       : undefined;
+    const itemProgress = computeStageItemProgress(activeStage, state?.artifact, {
+      scriptArtifact: stageStates['script_generation']?.artifact,
+      storyboardArtifact: stageStates['storyboard']?.artifact,
+      referenceArtifact: stageStates['reference_generation']?.artifact,
+      videoMode: effectiveReferenceMode ? 'reference' : (projectParams?.video_generation_mode || 'reference'),
+    });
 
     return (
       // key 绑定会话身份（tasks 5.1）：切会话时整枝卸载重建，阶段组件内的
@@ -3178,6 +3326,9 @@ export default function WorkflowPanel() {
         castSuggestions={scriptControl.suggestions}
         castPollPaused={castPollPaused}
         isAdmin={isAdmin}
+        autoMode={autoMode}
+        actionsSlot={actionsSlot}
+        itemProgress={itemProgress}
         artifacts={Object.keys(stageStates).reduce((acc: Record<string, unknown>, key) => {
           acc[key] = stageStates[key].artifact;
           return acc;
@@ -3239,12 +3390,21 @@ export default function WorkflowPanel() {
         isRunning={effectiveIsRunning}
         onStop={handleStop}
         autoMode={autoMode}
-        onAutoModeChange={handleAutoModeChange}
+        onAutoModeChange={handleAutoModeToggle}
         modelConfig={modelConfig}
         onModelConfigChange={handleModelConfigChange}
         projectStatus={projectStatus}
         timedOut={activeStage ? stageStates[activeStage]?.syncState === 'timed_out' : false}
         castReparseActive={Boolean(scriptControl.reparse && ['pending', 'running', 'superseded'].includes(scriptControl.reparse.status))}
+      />
+
+      {/* 阶段操作栏挂载容器：位于 TopBar（阶段进度条）下方、全局横幅上方，
+          StageActions 通过 portal 固定渲染在此，内容滚动时按钮始终可见 */}
+      <div
+        ref={setActionsSlot}
+        data-testid="stage-actions-slot"
+        inert={!stagesReady && !showHome ? true : undefined}
+        className="shrink-0"
       />
 
       {dispatchNotice && activeStage !== 'video_generation' && (
@@ -3322,11 +3482,13 @@ export default function WorkflowPanel() {
                 onClick={() => {
                   const stageId = scriptConfirmStage;
                   setScriptConfirmStage(null);
+                  autoResumeBlockedRef.current = false;
+                  autoResumeTriedRef.current = '';
                   if (stageId) void handleConfirmStage(stageId, true);
                 }}
                 className="rounded-xl bg-blue-600 px-6 py-2.5 text-sm font-bold text-white shadow-md transition-colors hover:bg-blue-700"
               >
-                确认并继续
+                确认并进入下一步
               </button>
             </div>
           </div>

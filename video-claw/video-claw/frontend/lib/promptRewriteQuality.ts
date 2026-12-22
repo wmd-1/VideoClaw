@@ -1,3 +1,7 @@
+import { expectedPromptRewriteIds } from './promptRewriteIds.mjs';
+
+export { expectedPromptRewriteIds };
+
 export interface PromptRewriteQuality {
   expectedIds: string[];
   itemIds: string[];
@@ -14,28 +18,6 @@ export interface PromptRewriteQuality {
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' ? value as Record<string, unknown> : null;
-}
-
-export function expectedPromptRewriteIds(storyboard: unknown): string[] {
-  const board = record(storyboard);
-  const episodes = board?.episodes;
-  if (!Array.isArray(episodes)) return [];
-  const ids: string[] = [];
-  const seen = new Set<string>();
-  for (const episodeValue of episodes) {
-    const episode = record(episodeValue);
-    const segments = episode?.segments;
-    if (!Array.isArray(segments)) continue;
-    for (const segmentValue of segments) {
-      const segment = record(segmentValue);
-      const id = String(segment?.segment_id || '').trim();
-      if (id && !seen.has(id)) {
-        seen.add(id);
-        ids.push(id);
-      }
-    }
-  }
-  return ids;
 }
 
 /** 与后端 core.prompt_rewrite_quality.assess_prompt_rewrite 保持同一业务语义。 */

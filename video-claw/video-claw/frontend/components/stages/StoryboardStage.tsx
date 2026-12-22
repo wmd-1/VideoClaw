@@ -76,6 +76,8 @@ export default function StoryboardStage({
   scriptArtifact,
   castReparseReady = true,
   isAdmin = false,
+  actionsSlot,
+  itemProgress,
   stagesReady = true
 }: StageViewProps) {
   const artifactData = (state.artifact ?? {}) as { episodes?: Episode[]; payload?: { episodes?: Episode[] } };
@@ -600,7 +602,7 @@ export default function StoryboardStage({
         )}
       </div>
 
-      {/* 底部确认操作 (参考角色/场景设计阶段 StageActions 放在底部) */}
+      {/* 阶段操作条（StageActions 统一经 portal 固定到顶部操作栏） */}
       <StageActions 
         status={state.status}
         onConfirm={onConfirm} 
@@ -622,6 +624,8 @@ export default function StoryboardStage({
         regenerateDisabled={!stagesReady}
         regenerateDisabledReason={!stagesReady ? '阶段列表加载中，执行入口已禁用' : ''}
         stageId="storyboard"
+        actionsSlot={actionsSlot}
+        progress={itemProgress}
       />
 
       <style jsx global>{`

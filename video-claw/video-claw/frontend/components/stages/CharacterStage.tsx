@@ -362,7 +362,7 @@ function AssetRow({
 }
 
 /* ─── 主组件 ─── */
-export default function CharacterStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, onUpdateArtifact, onArtifactMutated, onSaveSelections, showConfirm, isRunning, hasPendingItems, hasNextStageStarted, flaggedItems, onNavigateStage, isAdmin = false, stagesReady = true }: StageViewProps) {
+export default function CharacterStage({ state, sessionId, onConfirm, onIntervene, onExecute, onRegenerateStage, onUpdateArtifact, onArtifactMutated, onSaveSelections, showConfirm, isRunning, hasPendingItems, hasNextStageStarted, flaggedItems, onNavigateStage, isAdmin = false, actionsSlot, itemProgress, stagesReady = true }: StageViewProps) {
   const characters: AssetVersion[] = (state.artifact as CharacterStageArtifact | undefined)?.characters || [];
   const settingsData: AssetVersion[] = (state.artifact as CharacterStageArtifact | undefined)?.settings || [];
 
@@ -645,6 +645,8 @@ export default function CharacterStage({ state, sessionId, onConfirm, onInterven
         onExecute={onExecute}
         onRegenerateStage={onRegenerateStage}
         stageId="character_design"
+        actionsSlot={actionsSlot}
+        progress={itemProgress}
         hasPendingItems={hasPendingItems}
         hasNextStageStarted={hasNextStageStarted}
         isRunning={isRunning}

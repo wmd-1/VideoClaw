@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { CheckCircle, Edit3, Save, RefreshCw, Check, Loader2, Play } from 'lucide-react';
 import type { StageStatus } from './types';
 
@@ -28,7 +29,7 @@ interface StageActionsProps {
   hasPendingItems?: boolean;
   /** 后续阶段是否已开始（用于剧本阶段） */
   hasNextStageStarted?: boolean;
-  /** 是否显示"确认并继续"按钮（后续阶段已执行过时隐藏） */
+  /** 是否显示"确认并进入下一步"按钮（后续阶段已执行过时隐藏） */
   showConfirm?: boolean;
   /**
    * 后端阶段状态为 reconfirm：产物已完成但上游输入已变。
@@ -43,6 +44,10 @@ interface StageActionsProps {
   regenerateDisabled?: boolean;
   regenerateDisabledReason?: string;
   confirmLabel?: string;
+  /** 顶部操作栏挂载容器（由 WorkflowPanel 提供；缺省时原位渲染） */
+  actionsSlot?: HTMLElement | null;
+  /** 当前阶段条目进度（已完成 X / 总数 Y） */
+  progress?: { done: number; total: number; failed?: number } | null;
 }
 
 export default function StageActions({
@@ -68,7 +73,9 @@ export default function StageActions({
   executeDisabledReason = '',
   regenerateDisabled = false,
   regenerateDisabledReason = '',
-  confirmLabel = '确认并继续',
+  confirmLabel = '确认并进入下一步',
+  actionsSlot = null,
+  progress = null,
 }: StageActionsProps) {
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [showRegenerateConfirm, setShowRegenerateConfirm] = useState(false);
@@ -90,8 +97,12 @@ export default function StageActions({
   const showActions = status === 'waiting' || status === 'running' || status === 'completed' || status === 'stopped';
   // 保存选项：在 waiting、completed 和 stopped 状态下都显示
   const showSaveSelections = onSaveSelections && (status === 'waiting' || status === 'completed' || status === 'stopped');
-  // "确认并继续"在 showConfirm=true 且 waiting/running/completed 时显示（stopped 状态不显示确认）
+  // "确认并进入下一步"在 showConfirm=true 且 waiting/running/completed 时显示（stopped 状态不显示确认）
   const showConfirmBtn = showConfirm && (status === 'waiting' || status === 'running' || status === 'completed');
+  const progressDone = progress ? Math.min(progress.done, progress.total) : 0;
+  const progressPct = progress && progress.total > 0
+    ? Math.round((progressDone / progress.total) * 100)
+    : 0;
 
   const handleSaveClick = useCallback(async () => {
     if (!onSaveSelections || saveState !== 'idle') return;
@@ -107,8 +118,8 @@ export default function StageActions({
 
   if (!showExecute && !showRegenerate && !showActions && !showSaveSelections) return null;
 
-  return (
-    <div className="border-t border-gray-200 bg-white px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-3 flex-shrink-0">
+  const bar = (
+    <div className="border-b border-gray-200 bg-white px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 flex-shrink-0">
       {/* 左侧：重新生成/继续生成按钮（+ 输入已变更的提示） */}
       <div className="flex flex-wrap items-center gap-3">
         {(showExecute || showRegenerate) && reconfirm && (
@@ -121,7 +132,13 @@ export default function StageActions({
             onClick={onExecute}
             disabled={isExecuteDisabled}
             className="flex items-center gap-2 px-4 py-2 bg-white border border-orange-300 text-orange-600 rounded-lg text-sm font-medium hover:bg-orange-50 transition-colors disabled:border-gray-200 disabled:bg-gray-100 disabled:text-gray-400 disabled:opacity-100 disabled:cursor-not-allowed disabled:hover:bg-gray-100 disabled:hover:text-gray-400"
-            title={isExecuteDisabled ? executeDisabledReason : undefined}
+            title={isExecuteDisabled
+              ? executeDisabledReason
+              : status === 'error'
+                ? '重试：只补做未完成或失败的条目，已完成的内容不会重做'
+                : status === 'stopped' || isContinueStage
+                  ? '继续生成：只补做未完成或失败的条目，已完成的内容不会重做'
+                  : '开始生成本阶段'}
           >
             <Play className="w-4 h-4" />
             {status === 'error' ? '重试' : status === 'stopped' || isContinueStage ? '继续生成' : '开始生成'}
@@ -137,6 +154,22 @@ export default function StageActions({
             <RefreshCw className="w-4 h-4" />
             重新生成
           </button>
+        )}
+        {progress && progress.total > 0 && (
+          <div data-testid="stage-item-progress" className="flex items-center gap-2 min-w-0" title="当前阶段已完成条目 / 总条目：未完成时用「继续生成」补齐，整阶段重做才用「重新生成」">
+            <span className="text-[11px] text-gray-500 whitespace-nowrap">
+              已完成 <span className="font-semibold text-gray-700">{progressDone}</span>/{progress.total}
+              {progress.failed ? <span className="ml-1 text-red-500">· 失败 {progress.failed}</span> : null}
+            </span>
+            <div className="h-1.5 w-20 sm:w-28 rounded-full bg-gray-100 overflow-hidden">
+              <div className="h-full rounded-full bg-emerald-500 transition-all" style={{ width: `${progressPct}%` }} />
+            </div>
+            {showExecute && showRegenerate ? (
+              <span className="text-[10px] text-gray-400">
+                继续生成=补未完成，重新生成=整阶段重做
+              </span>
+            ) : null}
+          </div>
         )}
       </div>
 
@@ -223,4 +256,5 @@ export default function StageActions({
       )}
     </div>
   );
+  return actionsSlot ? createPortal(bar, actionsSlot) : bar;
 }

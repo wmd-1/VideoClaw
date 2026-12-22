@@ -768,7 +768,7 @@ export default function TopBar({
                 <button
                   onClick={() => onStageClick(stage.id)}
                   disabled={locked}
-                  title={locked ? (lockedStageTitle || '请先完成上一阶段并点击「确认并继续」') : undefined}
+                  title={locked ? (lockedStageTitle || '请先完成上一阶段并点击「确认并进入下一步」') : undefined}
                   className={clsx(
                     'flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all whitespace-nowrap flex-shrink-0',
                     locked
@@ -812,7 +812,7 @@ export default function TopBar({
                 ? 'bg-amber-50 text-amber-700 ring-1 ring-amber-200'
                 : 'text-gray-500 hover:bg-gray-50'
             )}
-            title={autoMode ? '自动托管：自动执行全流程' : '手动确认：每阶段需确认'}
+            title={autoMode ? '自动托管：自动执行并确认全部阶段（改写失败条目将自动接受继续，视频阶段回退默认拼装）' : '手动确认：每阶段需确认'}
           >
             <Zap className="w-3.5 h-3.5" />
             <span>{autoMode ? '自动托管' : '手动确认'}</span>
