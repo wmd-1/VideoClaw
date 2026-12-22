@@ -278,7 +278,7 @@ MovieAssistant 是一个 AI 视频生成系统，提供 REST API 供外部调用
 
 ---
 
-### 7. 确认并继续
+### 7. 确认并进入下一步
 
 确认当前阶段的修改，进入下一阶段。
 
@@ -389,7 +389,7 @@ curl -X POST "http://localhost:8000/api/project/${SESSION_ID}/execute/script_gen
 # 3. 获取剧本产物
 curl -s "http://localhost:8000/api/project/${SESSION_ID}/artifact/script_generation"
 
-# 4. 确认并继续到下一阶段
+# 4. 确认并进入下一步到下一阶段
 curl -s -X POST "http://localhost:8000/api/project/${SESSION_ID}/continue"
 
 # 5. 执行角色/场景设计阶段（character_design）
@@ -397,7 +397,7 @@ curl -X POST "http://localhost:8000/api/project/${SESSION_ID}/execute/character_
   -H "Content-Type: application/json" \
   -d '{"style": "anime"}'
 
-# 6. 确认并继续
+# 6. 确认并进入下一步
 curl -s -X POST "http://localhost:8000/api/project/${SESSION_ID}/continue"
 
 # 7. 执行分镜设计阶段（storyboard）
@@ -405,7 +405,7 @@ curl -X POST "http://localhost:8000/api/project/${SESSION_ID}/execute/storyboard
   -H "Content-Type: application/json" \
   -d '{"style": "anime"}'
 
-# 8. 确认并继续
+# 8. 确认并进入下一步
 curl -s -X POST "http://localhost:8000/api/project/${SESSION_ID}/continue"
 
 # 9. 执行参考图生成阶段（reference_generation）
@@ -413,7 +413,7 @@ curl -X POST "http://localhost:8000/api/project/${SESSION_ID}/execute/reference_
   -H "Content-Type: application/json" \
   -d '{"style": "anime"}'
 
-# 10. 确认并继续
+# 10. 确认并进入下一步
 curl -s -X POST "http://localhost:8000/api/project/${SESSION_ID}/continue"
 
 # 11. 执行视频生成阶段（video_generation）
@@ -421,7 +421,7 @@ curl -X POST "http://localhost:8000/api/project/${SESSION_ID}/execute/video_gene
   -H "Content-Type: application/json" \
   -d '{"style": "anime"}'
 
-# 12. 确认并继续
+# 12. 确认并进入下一步
 curl -s -X POST "http://localhost:8000/api/project/${SESSION_ID}/continue"
 
 # 13. 执行后期剪辑阶段（post_production）

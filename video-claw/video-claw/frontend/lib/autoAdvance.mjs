@@ -20,7 +20,7 @@ export function isAutoContinueStatus(status) {
 /**
  * 自动模式下的阶段推进决策（供两条自动链共用）：
  * - 'manual'：非自动模式，按手动停点逻辑处理；
- * - 'continue'：自动确认并继续（completed/session_completed/waiting/reconfirm）；
+ * - 'continue'：自动确认并进入下一步（completed/session_completed/waiting/reconfirm）；
  * - 'poll'：仍在执行，交给轮询；轮询落到终态后由响应式续跑接管；
  * - 'stop'：失败/停止/未开始等不可自动推进状态，停链等待用户处理。
  */

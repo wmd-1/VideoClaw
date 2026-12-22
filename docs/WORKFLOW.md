@@ -302,7 +302,7 @@ flowchart LR
 ```
 
 - **质量评审（可选）**：`quality` 仅在 `h3_rewrite.judge_enable=true` 时存在，是**软门槛**（不阻塞停点、不改状态归一、不承诺界面可见）；`applies_to_final=false` 表示评分针对修订前版本。离线 judge 评分脚本不在本变更范围，本阶段只提供运行时可选的评审能力。
-- **停点**：阶段完成进入 `waiting`，需用户确认后 `continue`；前端「确认改写结果并继续」。
+- **停点**：阶段完成进入 `waiting`，需用户确认后 `continue`；前端「确认改写结果并进入下一步」。
 - **四种介入**：① 单条重新生成（`regenerate_items`，后台单条，**不携带连续性链**，保留权威事实与 grounding）；② 按修改意见修订（`revise_items`，上一版进「用户修改」优先级区并作为 `superseded` 版本留存）；③ 直接编辑改写结果（更新 artifact）；④ 阶段级重新执行。
 - **实时反馈**：SSE 逐条上报进度（`percent` 按 (i+1)/总数，起始 2%、完成 100%，消息为「分镜 <id> 完成/失败」）与条目完成事件 `asset_complete{type:"items"}`。服务端收到事件时按 id 追加/更新本阶段产物条目并落盘（`orchestrator.merge_progress_artifact`），而**事件另带渲染字段**（`name/original_prompt/input_mode/duration/continuity/grounding/rewritten_prompt/truncated`），因此执行期条目能按完成顺序逐条出现并被检视。注意：改写正文**只走事件、不写入服务端 shell**（避开每条完成全量重写会话文件），所以执行中刷新/断线后条目正文会回落为明示的占位态（不会误报“改写结果为空”），完整正文以阶段完成后的产物为权威；超过上限时 `truncated=true`（上限为集中定义的工程默认值 8000 字符，尚未按真实分布校准）。
 - **下游消费**：视频生成阶段使用改写后的提示词；未产出或失败的条目由视频阶段回退默认拼装。
