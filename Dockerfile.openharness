@@ -1,0 +1,23 @@
+# OpenHarness Sidecar 镜像（方案 B：复用本地已内置 openharness-ai 0.1.9 / FastAPI / uvicorn 的基础镜像，纯离线构建）
+# 仅新增本 Sidecar 镜像，不改变既有后端 / 前端镜像构建方式。
+FROM design-agent-platform:latest
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    OPENHARNESS_CONFIG_DIR=/root/.openharness \
+    OH_SKILL_DIR=/root/.openharness/skills/videoclaw-ref2va-storyboard \
+    PATH=/opt/venv/bin:${PATH}
+
+WORKDIR /opt/oh-wrapper
+
+# 安装 Ref2VA 分镜改写 Skill（含 SKILL.md、references 与 VERSION）与 wrapper 运行时文件
+COPY skills/videoclaw-ref2va-storyboard /root/.openharness/skills/videoclaw-ref2va-storyboard
+COPY video-claw/video-claw/backend/prompts/prompt_rewrite/system_zh.txt /opt/oh-wrapper/prompts/system_zh.txt
+COPY video-claw/video-claw/backend/prompts/openharness/storyboard_task_zh.txt /opt/oh-wrapper/prompts/storyboard_task_zh.txt
+COPY openharness-sidecar/app.py openharness-sidecar/oh_json.py openharness-sidecar/verify_skill.py /opt/oh-wrapper/
+
+# 构建期执行 Skill references sha256 与 VERSION 一致性校验，失败即构建失败
+RUN /opt/venv/bin/python /opt/oh-wrapper/verify_skill.py /root/.openharness/skills/videoclaw-ref2va-storyboard
+
+EXPOSE 8002
+ENTRYPOINT ["/opt/venv/bin/python", "-m", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8002", "--app-dir", "/opt/oh-wrapper"]

@@ -144,6 +144,18 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "reference_generation": {
         "enable": True,
     },
+    # OpenHarness 上传剧本智能分镜改写（Sidecar oh -p 单次全量输出）
+    # 默认关闭；开启后新建的上传剧本会话固化 meta.storyboard_rewrite_mode=openharness。
+    "openharness": {
+        "enabled": False,
+        "base_url": "http://openharness:8002",
+        "timeout": 600,
+        # POC 校准：读取两份参考指南 + 全量改写需 12 轮（1-20 钳制）
+        "max_turns": 12,
+        "max_concurrency": 2,
+        # 实测校准：max_tokens=65536 时 4667 字（42 片段）完整输出且弱校验一次通过；0 表示不限
+        "max_script_chars": 5000,
+    },
     "custom_models": [],
 }
 
@@ -165,6 +177,26 @@ def _get(data: Dict[str, Any], path: str, default: Any = None) -> Any:
             return default
         current = current[part]
     return current
+
+
+def _normalize_openharness_section(section: Dict[str, Any]) -> None:
+    """就地归一化 openharness 配置段（供 _coerce_config 与 env 覆盖共用同一钳制口径）。"""
+    defaults = DEFAULT_CONFIG["openharness"]
+    section["enabled"] = _as_bool(section.get("enabled", defaults["enabled"]))
+    section["base_url"] = (
+        str(section.get("base_url") or defaults["base_url"]).strip().rstrip("/")
+    )
+    for key, lo, hi in (
+        ("timeout", 10, 3600),
+        ("max_turns", 1, 20),
+        ("max_concurrency", 1, 4),
+        ("max_script_chars", 0, 2_000_000),
+    ):
+        try:
+            value = int(section.get(key, defaults[key]))
+        except (TypeError, ValueError):
+            value = defaults[key]
+        section[key] = max(lo, min(hi, value))
 
 
 def _coerce_config(data: Dict[str, Any]) -> Dict[str, Any]:
@@ -261,6 +293,12 @@ def _coerce_config(data: Dict[str, Any]) -> Dict[str, Any]:
         reference_generation = copy.deepcopy(DEFAULT_CONFIG["reference_generation"])
         clean["reference_generation"] = reference_generation
     reference_generation["enable"] = _as_bool(reference_generation.get("enable"))
+
+    openharness = clean.get("openharness")
+    if not isinstance(openharness, dict):
+        openharness = copy.deepcopy(DEFAULT_CONFIG["openharness"])
+        clean["openharness"] = openharness
+    _normalize_openharness_section(openharness)
 
     database = clean.get("database")
     if not isinstance(database, dict):
@@ -397,6 +435,9 @@ ENV_H3_REWRITE_PATTERN = re.compile(
     r"|JUDGE_ENABLE|JUDGE_MODEL|JUDGE_THRESHOLD)$"
 )
 ENV_REFERENCE_GENERATION_PATTERN = re.compile(r"^VC_REFERENCE_GENERATION__(ENABLE)$")
+ENV_OPENHARNESS_PATTERN = re.compile(
+    r"^VC_OPENHARNESS__(ENABLED|BASE_URL|TIMEOUT|MAX_TURNS|MAX_CONCURRENCY|MAX_SCRIPT_CHARS)$"
+)
 ENV_MODEL_KEYS = {
     "VC_MODEL_LLM": "llm",
     "VC_MODEL_VLM": "vlm",
@@ -526,6 +567,7 @@ def _apply_env_overrides(
     design_agent_fields: Dict[str, str] = {}  # 旧 VC_DESIGN_AGENT__*（仅迁移提示，不生效）
     h3_rewrite_fields: Dict[str, str] = {}
     reference_generation_fields: Dict[str, str] = {}
+    openharness_fields: Dict[str, str] = {}
     database_fields: Dict[str, str] = {}
     storage_fields: Dict[str, str] = {}
     users_fields: Dict[str, str] = {}
@@ -577,6 +619,10 @@ def _apply_env_overrides(
         if match:
             reference_generation_fields[match.group(1).lower()] = value
             continue
+        match = ENV_OPENHARNESS_PATTERN.match(key)
+        if match:
+            openharness_fields[match.group(1).lower()] = value
+            continue
         if key.startswith("VC_DESIGN_AGENT_"):
             design_agent_fields[key] = value
             continue
@@ -589,6 +635,7 @@ def _apply_env_overrides(
                 "VC_COMMON_",
                 "VC_H3_REWRITE_",
                 "VC_REFERENCE_GENERATION_",
+                "VC_OPENHARNESS_",
                 "VC_DATABASE_",
                 "VC_STORAGE_",
                 "VC_USERS_",
@@ -764,6 +811,16 @@ def _apply_env_overrides(
             reference_section[field_name] = _as_bool(raw)
             env_fields.append(f"reference_generation.{field_name}")
 
+    if openharness_fields:
+        oh_section = effective.setdefault("openharness", {})
+        if not isinstance(oh_section, dict):
+            oh_section = copy.deepcopy(DEFAULT_CONFIG["openharness"])
+            effective["openharness"] = oh_section
+        for field_name, raw in openharness_fields.items():
+            oh_section[field_name] = raw
+            env_fields.append(f"openharness.{field_name}")
+        _normalize_openharness_section(oh_section)
+
     custom_list = effective.setdefault("custom_models", [])
     custom_by_id = {
         entry.get("id"): entry
@@ -896,6 +953,16 @@ def _strip_env_overridden(
                 h3_view.pop(field_name, None)
             else:
                 h3_view[field_name] = copy.deepcopy(file_value)
+        elif field_path.startswith("openharness."):
+            # OpenHarness 配置：恢复文件原值，不写入 env 覆盖值
+            field_name = field_path.split(".", 1)[1]
+            file_oh = current_file.get("openharness", {}) if isinstance(current_file, dict) else {}
+            file_value = file_oh.get(field_name) if isinstance(file_oh, dict) else None
+            oh_view = view.setdefault("openharness", {})
+            if file_value is None:
+                oh_view.pop(field_name, None)
+            else:
+                oh_view[field_name] = copy.deepcopy(file_value)
         elif field_path.startswith("database.") or field_path.startswith("storage.") or field_path.startswith("users."):
             section_name, field_name = field_path.split(".", 1)
             file_section = current_file.get(section_name, {}) if isinstance(current_file, dict) else {}
@@ -1231,6 +1298,12 @@ class Config:
     H3_REWRITE_JUDGE_MODEL = _get(CONFIG, "h3_rewrite.judge_model", "")
     H3_REWRITE_JUDGE_THRESHOLD = _get(CONFIG, "h3_rewrite.judge_threshold", 3)
     REFERENCE_GENERATION_ENABLED = _get(CONFIG, "reference_generation.enable", True)
+    OPENHARNESS_ENABLED = _get(CONFIG, "openharness.enabled", False)
+    OPENHARNESS_BASE_URL = _get(CONFIG, "openharness.base_url", "http://openharness:8002")
+    OPENHARNESS_TIMEOUT = _get(CONFIG, "openharness.timeout", 600)
+    OPENHARNESS_MAX_TURNS = _get(CONFIG, "openharness.max_turns", 12)
+    OPENHARNESS_MAX_CONCURRENCY = _get(CONFIG, "openharness.max_concurrency", 2)
+    OPENHARNESS_MAX_SCRIPT_CHARS = _get(CONFIG, "openharness.max_script_chars", 5000)
 
     BASE_DIR = str(BASE_DIR)
     CODE_DIR = os.path.join(BASE_DIR, "code")
@@ -1346,6 +1419,12 @@ class Config:
         cls.H3_REWRITE_JUDGE_MODEL = _get(clean, "h3_rewrite.judge_model", "")
         cls.H3_REWRITE_JUDGE_THRESHOLD = _get(clean, "h3_rewrite.judge_threshold", 3)
         cls.REFERENCE_GENERATION_ENABLED = _get(clean, "reference_generation.enable", True)
+        cls.OPENHARNESS_ENABLED = _get(clean, "openharness.enabled", False)
+        cls.OPENHARNESS_BASE_URL = _get(clean, "openharness.base_url", "http://openharness:8002")
+        cls.OPENHARNESS_TIMEOUT = _get(clean, "openharness.timeout", 600)
+        cls.OPENHARNESS_MAX_TURNS = _get(clean, "openharness.max_turns", 12)
+        cls.OPENHARNESS_MAX_CONCURRENCY = _get(clean, "openharness.max_concurrency", 2)
+        cls.OPENHARNESS_MAX_SCRIPT_CHARS = _get(clean, "openharness.max_script_chars", 5000)
 
         cls.DATABASE = _get(clean, "database", {})
         cls.STORAGE = _get(clean, "storage", {})

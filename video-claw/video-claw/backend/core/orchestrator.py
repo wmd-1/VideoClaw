@@ -153,6 +153,7 @@ SESSION_META_KEYS = (
     "enable_concurrency",
     "web_search",
     "episodes",
+    "storyboard_rewrite_mode",
 )
 
 
@@ -1252,6 +1253,17 @@ class WorkflowEngine:
             runs.discard(run)
             if not runs:
                 self._active_runs.pop(run.session_id, None)
+
+    def _resolve_stage_factory(self, stage: WorkflowStage, meta: Optional[Dict[str, Any]] = None):
+        """按会话固化 meta 解析 STORYBOARD 执行器工厂；其他阶段一律沿用 agent_factories。"""
+        factory = self.agent_factories[stage]
+        if stage == WorkflowStage.STORYBOARD:
+            mode = str(((meta or {}).get("storyboard_rewrite_mode")) or "").strip()
+            if mode == "openharness":
+                from core.agents.openharness_storyboard_agent import OpenHarnessStoryboardAgent
+
+                return OpenHarnessStoryboardAgent
+        return factory
 
     def _owns_current_execution(self, run: "_StageRun") -> bool:
         """本次执行是否仍是该阶段当前登记的执行（被新执行抢占后为 False）。
@@ -3342,7 +3354,8 @@ class WorkflowEngine:
                 input_data[name] = value
             self._inject_user_selections(inputs.runtime, stage.value, input_data)
 
-            agent = self.agent_factories[stage]()
+            factory = self._resolve_stage_factory(stage, view.meta if isinstance(view.meta, dict) else {})
+            agent = factory()
             agent.set_cancellation_check(combined_cancel_check)
             os.makedirs(run.publisher.work_root, exist_ok=True)
             agent.execution_root = run.publisher.work_root
@@ -3944,6 +3957,52 @@ class WorkflowEngine:
                         payload,
                         baseline=status_baseline,
                     )
+            # openharness 分镜双产物合并：在同步钩子、force_regenerate 下游清空与显式重跑孤儿清理之后
+            # 合入 prompt_rewrite（由 _mutate → _commit 同一次 CAS 原子提交）；无 extra_artifacts 时行为不变。
+            extra_artifacts = result.get("extra_artifacts") if isinstance(result, dict) else None
+            if isinstance(extra_artifacts, dict) and extra_artifacts:
+                merge_pr = None
+                for key, extra_payload in extra_artifacts.items():
+                    if (
+                        stage == WorkflowStage.STORYBOARD
+                        and key == "prompt_rewrite"
+                        and isinstance(after.meta, dict)
+                        and after.meta.get("storyboard_rewrite_mode") == "openharness"
+                        and isinstance(extra_payload, dict)
+                    ):
+                        merge_pr = extra_payload
+                    else:
+                        logger.warning(
+                            "[extra_artifacts] ignored non-whitelisted entry key=%s stage=%s mode=%s",
+                            key, stage_key, (after.meta or {}).get("storyboard_rewrite_mode") if isinstance(after.meta, dict) else None,
+                        )
+                if merge_pr is not None:
+                    pr_clean = copy.deepcopy(merge_pr)
+                    after.artifacts["prompt_rewrite"] = pr_clean
+                    pr_items = pr_clean.get("items") if isinstance(pr_clean.get("items"), list) else []
+                    if pr_items and all(
+                        isinstance(i, dict) and i.get("status") in ("done", "failed") for i in pr_items
+                    ):
+                        pr_status = "completed"
+                    elif pr_items:
+                        pr_status = "waiting"
+                    else:
+                        pr_status = "pending"
+                    after.status["prompt_rewrite"] = pr_status
+                    pr_progress = dict(after.stage_progress.get("prompt_rewrite") or {})
+                    # 提示词已随分镜全量重生成：清除待重新确认标记与过期详情
+                    for stale_key in ("stale_episodes", "stale_reason", "stale_at", "missing_inputs"):
+                        pr_progress.pop(stale_key, None)
+                    pr_msg = {"completed": "已完成", "waiting": "等待确认", "pending": "待执行"}[pr_status]
+                    pr_progress.update({
+                        "phase": "prompt_rewrite",
+                        "step": pr_msg,
+                        "message": pr_msg,
+                        "percent": 100 if pr_status in ("completed", "waiting") else pr_progress.get("percent", 0),
+                        "updated_at": time.time(),
+                    })
+                    after.stage_progress["prompt_rewrite"] = pr_progress
+
             waiting = after.status.get(stage_key) == "waiting"
             if stop_requested and after.status.get(stage_key) == "stopped":
                 message = "已停止"
@@ -3975,7 +4034,9 @@ class WorkflowEngine:
                 for downstream in order[order.index(stage) + 1:]:
                     previous = after.executions.get(downstream.value) or {}
                     execution_id = str(previous.get("execution_id") or "")
-                    if execution_id:
+                    # 只有仍处 running 的执行层记录才能迁移到 interrupted；已终态（completed/interrupted）的
+                    # 旧执行若再次 finish 会触发 CommitStale，导致上游重做整批原子提交被回滚丢弃。
+                    if execution_id and previous.get("status") == "running":
                         states[downstream.value] = {
                             "action": "finish",
                             "execution_id": execution_id,

@@ -169,5 +169,23 @@ services:
     ports:
       - "${FRONTEND_PORT:-3000}:3000"
 
+  openharness:
+    # 仅新增 Sidecar 服务：不暴露宿主机/公网端口，只对 compose 内网后端开放。
+    image: video-claw-openharness:latest
+    pull_policy: never
+    container_name: video-claw-openharness
+    restart: unless-stopped
+    environment:
+      OH_MODEL: "${OH_MODEL:-}"
+      OH_BASE_URL: "${OH_BASE_URL:-}"
+      OH_API_KEY: "${OH_API_KEY:-}"
+      OH_API_FORMAT: "${OH_API_FORMAT:-openai}"
+      OH_REQUEST_TIMEOUT: "${OH_REQUEST_TIMEOUT:-600}"
+      OH_MAX_CONCURRENCY: "${OH_MAX_CONCURRENCY:-2}"
+      OH_MAX_TURNS: "${OH_MAX_TURNS:-12}"
+      OH_MAX_TOKENS: "${OH_MAX_TOKENS:-65536}"
+    expose:
+      - "8002"
+
 volumes:
   pgdata:

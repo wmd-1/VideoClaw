@@ -821,6 +821,16 @@ async def start_project(req: ProjectStartRequest, user: CurrentUser = Depends(ge
         )
         effective_mode = str(effective_values.get("video_generation_mode") or "first_frame")
 
+    # 模式在会话创建时固化：仅「上传剧本 + 开关开启」进入 openharness，其余一律 native。
+    storyboard_rewrite_mode = (
+        "openharness" if (script_source == "upload" and Config.OPENHARNESS_ENABLED) else "native"
+    )
+    if storyboard_rewrite_mode == "openharness":
+        # 首期仅支持 Ref2VA：固定视频生成模式为 reference，忽略用户所选其他模式；
+        # 后续前置依赖校验照常基于实际生效的 reference 模式执行。
+        effective_mode = "reference"
+        effective_values["video_generation_mode"] = "reference"
+
     from core.video_dispatch_errors import ACTION_EDIT_PARAMETERS, PARAMETER_INVALID, VideoDispatchDetail
     from core.video_pool_selection import strict_integer_issues
 
@@ -851,6 +861,7 @@ async def start_project(req: ProjectStartRequest, user: CurrentUser = Depends(ge
         "idea": final_idea,
         "user_textbox_input": req.idea,
         "script_source": script_source,
+        "storyboard_rewrite_mode": storyboard_rewrite_mode,
         "style": effective_values.get("style") or getattr(settings, "STYLE", None) or "realistic",
         "video_ratio": effective_values.get("video_ratio") or "16:9",
         "video_resolution": effective_values.get("video_resolution") or "768P",
@@ -929,6 +940,7 @@ async def start_project(req: ProjectStartRequest, user: CurrentUser = Depends(ge
             "video_start_end_model": meta["video_start_end_model"],
             "video_reference_model": meta["video_reference_model"],
             "video_generation_mode": meta["video_generation_mode"],
+            "storyboard_rewrite_mode": meta["storyboard_rewrite_mode"],
             "video_dispatch_mode": meta["video_dispatch_mode"],
             "video_profile_id": meta["video_profile_id"],
             "video_model": meta["video_model"],

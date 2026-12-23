@@ -44,3 +44,8 @@ video-claw/video-claw/frontend/tests/
 # ---- Editor noise ----------------------------------------------------------
 **/.DS_Store
 **/*.md
+!skills/videoclaw-ref2va-storyboard/SKILL.md
+
+# Local verification / spec directories not used by any image build
+tmp_verify/
+openspec/

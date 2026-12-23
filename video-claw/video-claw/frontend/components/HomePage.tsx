@@ -27,6 +27,8 @@ export interface ProjectParams {
   file_path?: string; // 上传的文件路径 (由后端返回的文件名)
   /** 剧本来源：idea=按灵感生成；upload=保真导入上传剧本 */
   script_source?: 'idea' | 'upload';
+  /** 创建时固化的分镜改写模式（native / openharness），由后端响应 params 透出 */
+  storyboard_rewrite_mode?: string;
   style: string;
   video_ratio: string;
   video_resolution: string;
@@ -118,6 +120,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
   const [selectedFps, setSelectedFps] = useState('');
   const [configLoading, setConfigLoading] = useState(true);
   const [configError, setConfigError] = useState('');
+  const [openharnessEnabled, setOpenharnessEnabled] = useState(false);
   const [savingGlobal, setSavingGlobal] = useState(false);
   const [globalMessage, setGlobalMessage] = useState('');
   const [globalError, setGlobalError] = useState('');
@@ -211,6 +214,7 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
         const resp = await apiFetch('/api/config');
         if (!resp.ok) throw new Error('读取默认模型配置失败');
         const data = await resp.json();
+        if (!cancelled) setOpenharnessEnabled(data.config?.openharness?.enabled === true);
         const models = data.config?.models || {};
         const generation = data.config?.generation || {};
         // Legacy config compatibility: older config.yaml only has models.video, so treat it as first-frame video.
@@ -445,7 +449,12 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
               </button>
             </div>
             {creationMode === 'upload' && (
-              <span className="text-xs text-gray-400">按原文保真解析，不重新生成</span>
+              <div className="flex flex-col gap-0.5">
+                <span className="text-xs text-gray-400">按原文保真解析，不重新生成</span>
+                {openharnessEnabled && (
+                  <span className="text-xs text-violet-600">分镜与提示词由智能体按剧本内容重新规划</span>
+                )}
+              </div>
             )}
           </div>
           {creationMode === 'idea' ? (
@@ -464,6 +473,9 @@ export default function HomePage({ onStartProject, onResumeProject, onDeleteSess
           ) : (
             <div className="min-h-[100px] flex flex-col justify-center gap-3 text-sm text-gray-500">
               <span>上传 TXT / MD / DOCX / PDF 剧本，系统将按原文保真解析为结构化剧本，并自动提取角色与场景。</span>
+              {openharnessEnabled && (
+                <span className="text-xs text-violet-600">剧本字数不超过5000字</span>
+              )}
             </div>
           )}
 

@@ -149,6 +149,7 @@ interface SessionMeta {
   expand_idea?: boolean;
   enable_concurrency?: boolean;
   web_search?: boolean;
+  storyboard_rewrite_mode?: string;
   [key: string]: unknown;
 }
 
@@ -1243,6 +1244,7 @@ export default function WorkflowPanel() {
           projectParams: {
             idea: s.idea || s.user_textbox_input || '',
             script_source: s.script_source === 'upload' ? 'upload' : 'idea',
+            storyboard_rewrite_mode: s.storyboard_rewrite_mode || undefined,
             style: s.style || '',
             video_ratio: s.video_ratio || '16:9',
             video_resolution: s.video_resolution || '768P',
@@ -1920,7 +1922,14 @@ export default function WorkflowPanel() {
       // 新项目也要把 session 写进地址栏：URL 同步 effect 只在“URL 已是本会话”时补 stage，
       // 不会替新会话补 session；此处显式写入并保留 User 等外部参数，与恢复历史会话一致。
       router.push(buildWorkflowUrl(searchParams.toString(), result.session_id));
-      commitSessionView(token, { projectParams: params });
+      const startRespParams = (result.params || {}) as { storyboard_rewrite_mode?: string; video_generation_mode?: ProjectParams['video_generation_mode'] };
+      commitSessionView(token, {
+        projectParams: {
+          ...params,
+          storyboard_rewrite_mode: startRespParams.storyboard_rewrite_mode || params.storyboard_rewrite_mode,
+          video_generation_mode: startRespParams.video_generation_mode || params.video_generation_mode,
+        },
+      });
 
       // 添加到历史
       setHistory(prev => [
@@ -3288,6 +3297,11 @@ export default function WorkflowPanel() {
           >
             前往{STAGES.find(stage => stage.id === downstreamStage)?.name || downstreamStage}
           </button>
+        </div>
+      )}
+      {activeStage === 'storyboard' && projectParams?.storyboard_rewrite_mode === 'openharness' && (
+        <div className="mx-4 mt-4 shrink-0 rounded-xl border border-violet-200 bg-violet-50 px-4 py-2.5 text-xs text-violet-700">
+          分镜与提示词由智能体按剧本内容重新规划
         </div>
       )}
       <div className="min-h-0 flex-1">

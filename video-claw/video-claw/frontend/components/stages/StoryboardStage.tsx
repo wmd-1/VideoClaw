@@ -80,7 +80,19 @@ export default function StoryboardStage({
   itemProgress,
   stagesReady = true
 }: StageViewProps) {
-  const artifactData = (state.artifact ?? {}) as { episodes?: Episode[]; payload?: { episodes?: Episode[] } };
+  const artifactData = (state.artifact ?? {}) as {
+    episodes?: Episode[];
+    payload?: { episodes?: Episode[] };
+    meta?: { source?: string; cleaning_report?: { ignored?: Array<{ text?: string; reason?: string }> } };
+  };
+  const isOpenharnessStoryboard = artifactData?.meta?.source === 'openharness';
+  const openharnessIgnored = useMemo(
+    () => (isOpenharnessStoryboard && Array.isArray(artifactData?.meta?.cleaning_report?.ignored)
+      ? (artifactData.meta?.cleaning_report?.ignored || []).filter(item => item && typeof item === 'object')
+      : []),
+    [artifactData, isOpenharnessStoryboard],
+  );
+  const [ignoredOpen, setIgnoredOpen] = useState(false);
 
   // 获取剧集数据 (新结构)
   const episodes: Episode[] = useMemo(() => {
@@ -600,6 +612,37 @@ export default function StoryboardStage({
             })}
           </div>
         )}
+      {/* openharness 产物只读「忽略清单」折叠区：展示被智能体跳过未生成镜头的原文与原因 */}
+      {isOpenharnessStoryboard && (
+        <div className="mt-4 rounded-xl border border-gray-200 bg-white overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setIgnoredOpen(prev => !prev)}
+            aria-expanded={ignoredOpen}
+            className="w-full flex items-center justify-between px-4 py-3 text-left hover:bg-gray-50 transition-colors"
+          >
+            <span className="flex items-center gap-2 text-xs font-semibold text-gray-700">
+              {ignoredOpen ? <ChevronDown className="w-4 h-4 text-gray-400" /> : <ChevronRight className="w-4 h-4 text-gray-400" />}
+              忽略清单（智能体跳过非镜头内容 {openharnessIgnored.length} 条）
+            </span>
+            <span className="text-[11px] text-gray-400">只读</span>
+          </button>
+          {ignoredOpen && (
+            <div className="border-t border-gray-100 px-4 py-3 space-y-2 max-h-72 overflow-y-auto custom-scrollbar">
+              {openharnessIgnored.length === 0 ? (
+                <p className="text-xs text-gray-400">本次未登记忽略内容</p>
+              ) : (
+                openharnessIgnored.map((item, idx) => (
+                  <div key={idx} className="rounded-lg bg-gray-50 px-3 py-2 text-xs">
+                    <p className="text-gray-700 whitespace-pre-wrap">{String(item.text || '')}</p>
+                    <p className="mt-1 text-gray-500">原因：{String(item.reason || '非镜头内容')}</p>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      )}
       </div>
 
       {/* 阶段操作条（StageActions 统一经 portal 固定到顶部操作栏） */}

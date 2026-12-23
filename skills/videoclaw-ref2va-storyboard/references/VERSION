@@ -1,0 +1,13 @@
+# H3 Prompt Writing 知识资产来源清单
+# 官方 Skill 更新时 diff 此清单判断是否需要同步
+source: MiniMax-AI/MiniMax-H3 skills/h3-prompt-writing
+via: Design_Agent_Platform skills/h3-prompt-writing（openspec/changes/embed-openharness-h3-prompt-writer/assets/ 交接）
+skill: h3-prompt-writing
+imported_at: 2026-09-28
+# 内容 hash（sha256，逐字节原样保留，不做任何改写）
+# 注：上游 2026-09-28 初始 sha256 为 base=2cfebc09... / ref=1e574f35...；
+# d2ece4a 清理指南示例禁词后已更新下列哈希，与目录内实际文件一致。
+base-en.txt: 08a7ce4de3d80a8698bb30c5bd6afbfe18d0cf9db4f3e8dc5eb70e30a7e1f6e6
+ref-en.txt: c02af03a5e6fd975bc17feb20750a3bba0802b0912af4b3f7aeb37f00f91aaf8
+# 说明：SKILL.md（40 行）不作为运行时文件加载——其工作流语义与输出规范经提炼
+# 进入 ../system_zh.txt；运行时消费的是 system_zh.txt + 本目录两份指南原文。

@@ -130,6 +130,15 @@ h3_rewrite:
 reference_generation:
   enable: true
 
+# OpenHarness 上传剧本智能分镜改写：开启后新建的上传剧本会话使用 openharness 模式并固定 reference 视频模式
+openharness:
+  enabled: false
+  base_url: http://openharness:8002
+  timeout: 600
+  max_turns: 12
+  max_concurrency: 2
+  max_script_chars: 5000
+
 # 自定义模型注册：通过 provider 引用上面的供应商；types 取值 llm/vlm/t2i/i2i/video；
 # concurrency 缺省 1（本地单卡服务最保守）；model 为实际请求的模型名，按部署修改。
 custom_models:

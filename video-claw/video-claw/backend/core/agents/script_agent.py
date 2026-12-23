@@ -1093,6 +1093,7 @@ class ScriptWriterAgent(AgentInterface):
 
         sid = input_data.get("session_id", "")
         session_meta = self._session_meta(input_data)
+        is_oh_mode = str(session_meta.get("storyboard_rewrite_mode") or "").strip() == "openharness"
         file_path = str(session_meta.get("file_path") or input_data.get("file_path") or "").strip()
         if not file_path:
             raise ValueError("导入剧本缺少上传文件")
@@ -1205,101 +1206,134 @@ class ScriptWriterAgent(AgentInterface):
         subject_mode = self._normalize_subject_mode(meta_data.get("subject_mode")) or DEFAULT_SUBJECT_MODE
 
         self._report_progress("剧本导入", "正在组装结构化剧本...", 90)
-        # 清洗：规则层在原文行号上运行，产物组装使用清洗后的行列表；
-        # 集级分段点与场景标题映射按「原文行号→清洗后行号」换算后再传入。
-        cleaning = script_cleaning.clean_script(raw_text)
-        if cleaning.summary.get("removed_lines"):
-            self._report_progress(
-                "剧本导入", f"已清理 {cleaning.summary['removed_lines']} 行非正文", 86
-            )
-        # 清洗裁决与逐行时长：与清洗合并为一次模型调用；失败回退规则层。
-        try:
-            known_names = (script_import.extract_cast(lines) or []) + list(inferred_characters or [])
-            model_decisions = await self._clean_estimate_with_model(
-                cleaning,
-                known_names,
-                is_zh,
-                _call,
-            )
-            if model_decisions:
-                applied = script_cleaning.apply_model_decisions(
-                    cleaning, model_decisions, character_names=known_names
-                )
-                logger.info("[ScriptImport] model decisions: %s", applied)
-        except Exception:
-            logger.warning("[ScriptImport] 清洗裁决失败，回退规则层", exc_info=True)
-        clean_text = "\n".join(cleaning.clean_lines)
-        clean_starts = [
-            cleaning.line_map[line]
-            for line in (llm_starts or [])
-            if line in cleaning.line_map
-        ]
-        clean_heading_mapping = {
-            cleaning.line_map[line]: name
-            for line, name in (heading_mapping or {}).items()
-            if line in cleaning.line_map
-        }
-        artifact = script_import.build_import_artifact(
-            clean_text,
-            session_id=sid,
-            title=str(meta_data.get("title") or cleaning.meta.get("title") or "").strip(),
-            logline=str(meta_data.get("logline") or "").strip(),
-            genre=meta_data.get("genre") if isinstance(meta_data.get("genre"), list) else [],
-            mood=str(meta_data.get("mood") or cleaning.meta.get("tone") or "").strip(),
-            film_type=film_type,
-            subject_mode=subject_mode,
-            llm_start_lines=clean_starts or None,
-            inferred_characters=inferred_characters,
-            inferred_settings=inferred_settings,
-            setting_by_heading_line=clean_heading_mapping or None,
-        )
-        meta = artifact.setdefault("meta", {})
-        # 导入剧本以内容完整与节奏舒适优先：原文目标时长只作提示，不再硬压分镜
-        meta["duration_budget"] = "advisory"
-        # 上传原文（截断上限）与清洗摘要：被剔除的行可逐行回查。
         raw_limit = 200000
-        meta["raw_source_text"] = raw_text[:raw_limit]
-        import_summary = dict(cleaning.summary)
-        import_summary["truncated"] = len(raw_text) > raw_limit
-        meta["import_summary"] = import_summary
-        # 行标注：把清洗层判定的叠加层/时间码/说话人合并进清洗后的标注。
-        for item in artifact.get("line_annotations") or []:
-            if not isinstance(item, dict):
-                continue
-            info = cleaning.line_info.get(item.get("line"))
-            if not info:
-                continue
-            if info.get("kind") in ("subtitle", "sfx", "effect", "transition", "caption", "ui_text"):
-                # caption（字幕/音效类裁决）与 ui_text（屏幕界面文字）都不参与计时。
-                item["type"] = "subtitle" if info["kind"] == "caption" else info["kind"]
-                item["overlay"] = True
-            elif info.get("kind") in ("scene_desc", "heading", "placeholder", "shot_heading"):
-                item["type"] = info["kind"]
-            item["kind"] = info.get("kind")
-            if info.get("timecode") is not None:
-                item["timecode"] = int(info["timecode"])
-            if info.get("block_timecode"):
-                # 剧本自带的镜头或段落标题已从正文移除：它的时间范围与镜头要求记在这一行正文上。
-                item["block_timecode"] = int(info["block_timecode"])
-                if info.get("shot_hint"):
-                    item["shot_hint"] = info["shot_hint"]
-            if info.get("speaker"):
-                item["speaker"] = info["speaker"]
-            if info.get("spoken_text"):
-                item["spoken_text"] = info["spoken_text"]
-            if info.get("action_text"):
-                item["action_text"] = info["action_text"]
-            if info.get("model_duration") is not None:
-                item["duration"] = int(info["model_duration"])
-            if info.get("table_row"):
-                item["table_row"] = True
+        if is_oh_mode:
+            # openharness 模式：跳过 script_cleaning 规则清洗与模型裁决，直接对归一原文
+            # 组装最小结构化产物；llm_starts / heading_mapping 均已是原文行号，不经 line_map 换算。
+            extracted_meta = script_import.extract_meta(lines)
+            artifact = script_import.build_import_artifact(
+                raw_text,
+                session_id=sid,
+                title=str(meta_data.get("title") or extracted_meta.get("title") or "").strip(),
+                logline=str(meta_data.get("logline") or "").strip(),
+                genre=meta_data.get("genre") if isinstance(meta_data.get("genre"), list) else [],
+                mood=str(meta_data.get("mood") or extracted_meta.get("tone") or "").strip(),
+                film_type=film_type,
+                subject_mode=subject_mode,
+                llm_start_lines=llm_starts,
+                inferred_characters=inferred_characters,
+                inferred_settings=inferred_settings,
+                setting_by_heading_line=heading_mapping or None,
+            )
+            # 未清洗原文中紧邻角色段的标签行（如「制作说明：…」）可能被规则误抽为角色；
+            # 仅剔除固定非角色标签名条目，不动 original_text 与分集切片。
+            non_char_labels = {
+                "制作说明", "制作备注", "备注", "注意事项", "导演阐述", "导演备注",
+                "注", "AI 提示词", "AI提示词",
+            }
+            artifact["characters"] = [
+                c for c in (artifact.get("characters") or [])
+                if str(c.get("name") or "").strip() not in non_char_labels
+            ]
+            meta = artifact.setdefault("meta", {})
+            meta["duration_budget"] = "advisory"
+            meta["raw_source_text"] = raw_text[:raw_limit]
+            meta["import_summary"] = {"mode": "openharness", "cleaning_skipped": True}
+        else:
+            # 清洗：规则层在原文行号上运行，产物组装使用清洗后的行列表；
+            # 集级分段点与场景标题映射按「原文行号→清洗后行号」换算后再传入。
+            cleaning = script_cleaning.clean_script(raw_text)
+            if cleaning.summary.get("removed_lines"):
+                self._report_progress(
+                    "剧本导入", f"已清理 {cleaning.summary['removed_lines']} 行非正文", 86
+                )
+            # 清洗裁决与逐行时长：与清洗合并为一次模型调用；失败回退规则层。
+            try:
+                known_names = (script_import.extract_cast(lines) or []) + list(inferred_characters or [])
+                model_decisions = await self._clean_estimate_with_model(
+                    cleaning,
+                    known_names,
+                    is_zh,
+                    _call,
+                )
+                if model_decisions:
+                    applied = script_cleaning.apply_model_decisions(
+                        cleaning, model_decisions, character_names=known_names
+                    )
+                    logger.info("[ScriptImport] model decisions: %s", applied)
+            except Exception:
+                logger.warning("[ScriptImport] 清洗裁决失败，回退规则层", exc_info=True)
+            clean_text = "\n".join(cleaning.clean_lines)
+            clean_starts = [
+                cleaning.line_map[line]
+                for line in (llm_starts or [])
+                if line in cleaning.line_map
+            ]
+            clean_heading_mapping = {
+                cleaning.line_map[line]: name
+                for line, name in (heading_mapping or {}).items()
+                if line in cleaning.line_map
+            }
+            artifact = script_import.build_import_artifact(
+                clean_text,
+                session_id=sid,
+                title=str(meta_data.get("title") or cleaning.meta.get("title") or "").strip(),
+                logline=str(meta_data.get("logline") or "").strip(),
+                genre=meta_data.get("genre") if isinstance(meta_data.get("genre"), list) else [],
+                mood=str(meta_data.get("mood") or cleaning.meta.get("tone") or "").strip(),
+                film_type=film_type,
+                subject_mode=subject_mode,
+                llm_start_lines=clean_starts or None,
+                inferred_characters=inferred_characters,
+                inferred_settings=inferred_settings,
+                setting_by_heading_line=clean_heading_mapping or None,
+            )
+            meta = artifact.setdefault("meta", {})
+            # 导入剧本以内容完整与节奏舒适优先：原文目标时长只作提示，不再硬压分镜
+            meta["duration_budget"] = "advisory"
+            # 上传原文（截断上限）与清洗摘要：被剔除的行可逐行回查。
+            meta["raw_source_text"] = raw_text[:raw_limit]
+            import_summary = dict(cleaning.summary)
+            import_summary["truncated"] = len(raw_text) > raw_limit
+            meta["import_summary"] = import_summary
+            # 行标注：把清洗层判定的叠加层/时间码/说话人合并进清洗后的标注。
+            for item in artifact.get("line_annotations") or []:
+                if not isinstance(item, dict):
+                    continue
+                info = cleaning.line_info.get(item.get("line"))
+                if not info:
+                    continue
+                if info.get("kind") in ("subtitle", "sfx", "effect", "transition", "caption", "ui_text"):
+                    # caption（字幕/音效类裁决）与 ui_text（屏幕界面文字）都不参与计时。
+                    item["type"] = "subtitle" if info["kind"] == "caption" else info["kind"]
+                    item["overlay"] = True
+                elif info.get("kind") in ("scene_desc", "heading", "placeholder", "shot_heading"):
+                    item["type"] = info["kind"]
+                item["kind"] = info.get("kind")
+                if info.get("timecode") is not None:
+                    item["timecode"] = int(info["timecode"])
+                if info.get("block_timecode"):
+                    # 剧本自带的镜头或段落标题已从正文移除：它的时间范围与镜头要求记在这一行正文上。
+                    item["block_timecode"] = int(info["block_timecode"])
+                    if info.get("shot_hint"):
+                        item["shot_hint"] = info["shot_hint"]
+                if info.get("speaker"):
+                    item["speaker"] = info["speaker"]
+                if info.get("spoken_text"):
+                    item["spoken_text"] = info["spoken_text"]
+                if info.get("action_text"):
+                    item["action_text"] = info["action_text"]
+                if info.get("model_duration") is not None:
+                    item["duration"] = int(info["model_duration"])
+                if info.get("table_row"):
+                    item["table_row"] = True
         # 目标来源判定：用户填写 > 剧本标注（多集按集数折算）> 默认 30s
         session_target = session_meta.get("target_duration_seconds") if isinstance(session_meta, dict) else None
         label_seconds = duration_target.parse_script_duration_labels(lines)
         if label_seconds is None:
             label_seconds = duration_target.clamp_target_seconds(meta.get("target_duration_seconds"))
-        if label_seconds is None:
-            # 规格：没有时长标签时，取表格时间码与剧本自带镜头标题的时间范围之和作为目标。
+        if label_seconds is None and not is_oh_mode:
+            # 规格：没有时长标签时，取表格时间码与剧本自带镜头标题的时间范围之和作为目标（仅原生清洗模式）。
             timecode_total = sum(
                 int(info.get("timecode") or info.get("block_timecode") or 0)
                 for info in cleaning.line_info.values()
