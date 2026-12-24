@@ -181,3 +181,32 @@
 ## 8. 审核结论
 
 实施与验收证据支持 **27/27 任务完成**；任务 8.3 审核记录已交付且无未处理的实施必修项。经用户确认的审核收口（默认 `max_script_chars=5000` + `OH_MAX_TOKENS=65536`、超限独立项目文案与前端字数提示、Sidecar 凭据 env 注入、`--strict` 精炼归零与规格/design 同步）均已实测通过：后端全量 `1734 passed, 3 failed`（无新增失败）、Sidecar 契约 13/13 PASS、线上真实 `oh` env 凭据调用 200 且 argv 无密钥、前端构建/100 单测/截图通过，OpenSpec 非 strict 与 `--strict` 均退出码 0。环境受限未实跑项已在 §4.0、§7 与 `tasks.md` 8.1 明确声明。Git 提交与 `openspec archive` 按项目规范留待用户确认后执行。
+
+---
+
+## 后补加固与迁移部署口径（2026-12-24，OpenSpec 归档后的运维跟进）
+
+本小节为归档后的运行加固记录，未走新的 OpenSpec 变更；相关代码改动以工作区最新版本为准。
+
+### 1. 迁移与日常更新统一口径（以此为准）
+
+- **首次部署/同步到迁移服务器**：
+  1. 同步宿主机目录（均为只读挂载源，缺一不可）：`openharness-sidecar/`、`video-claw/video-claw/backend/prompts/`、`skills/videoclaw-ref2va-storyboard/`；
+  2. 准备依赖镜像 `video-claw-openharness:latest`（仅提供 Python 与依赖环境）：首次可在具备本地 `design-agent-platform:latest` 基础镜像的机器上离线构建一次（`docker build --pull=false --network=none -f Dockerfile.openharness -t video-claw-openharness:latest .`），或在本机 `docker save` 后传至迁移机 `docker load`；
+  3. 配置迁移机 `.env`（`OH_MODEL`/`OH_BASE_URL`/`OH_API_KEY`/`OH_API_FORMAT`，建议 `OH_MAX_TOKENS=65536`）并确认后端 `openharness` 配置（`enabled` 按需、`max_script_chars=5000`）；
+  4. 执行 **`docker compose up -d openharness`**：因为首次引入了 volume 挂载与 `entrypoint` 覆盖，`restart` 不会加载新挂载与启动命令，必须用 `up -d`。此前回复中「每次迁移/改代码都离线重建 Sidecar 镜像」的说法作废。
+- **日常改代码 / 提示词 / Skill（免重建）**：Sidecar 的 wrapper 代码（`/opt/oh-wrapper-src`）、提示词模板（`/opt/sidecar-prompts/...`）与 Skill 均按目录从宿主机只读挂载进容器，修改宿主机文件后执行 **`docker compose restart openharness`** 即生效，无需 `docker build`。
+- **日志落盘**：Sidecar 运行日志与每次 `oh -p` 的 stdout/stderr/meta（解析失败另存 `result_text.txt`）落在宿主机 `data/logs/openharness/`，随 `data/` 一起迁移，均已对 `OH_API_KEY` 脱敏。
+
+### 2. 加固项与实测结论
+
+- **模板自检门禁（加固）**：`lifespan` 校验系统提示词与任务模板文件均存在且非空；缺失时写入启动 `ERROR` 日志、`/healthz` 返回 `status="degraded"` 且 `prompts_ok=false`（HTTP 仍为 200 以兼容健康探测），`POST /storyboard-rewrite` 返回 503（`model_not_configured`，后端 Client 可直接识别）。
+- **解析容错增强**：`strict=False` 容忍字符串内真实换行；支持 `result`/`data` 字典或单元素数组包装解包；`_has_task_keys` 支持 `list` 递归避免 skip 优化漏掉数组内任务对象；支持「前导文字 + 半截 JSON」的疑似 token 截断识别与明确文案。
+- **复测证据**（均为既有镜像/挂载实测）：契约测试 **18/18 PASS**（含模板缺失 degraded/503、数组包装解析用例）；后端 Docker 测试容器内 4 个 openharness 测试文件 **41 passed**；运行态真实 `oh` 成功 200、超时 504、宿主机落盘齐全、API Key 零泄露、Sidecar 残留 `oh` 进程 0；挂载代码免构建 restart 热更新实测生效。
+
+### 3. 已知边界与未完成定因项（登记即可，非阻塞）
+
+- `_unclosed_json_state` 对字符串内未转义双引号可能误判引号状态，只影响「疑似截断」的提示文案分类，不影响拒绝残缺 JSON 的判定。
+- 镜像内 `/opt/oh-wrapper` 仍保留一份构建时旧副本，运行态 `entrypoint` 只使用挂载目录 `/opt/oh-wrapper-src`，不读取旧副本；镜像依赖层与宿主代码需保持版本配套。
+- 迁移服务器曾出现的 `text_len=40080, candidate_mode=''` 502 尚未在迁移机复测取证。按上述「up -d」部署后复跑一次：若仍 502，取回 `data/logs/openharness/oh-<request_id>.result_text.txt` 与 `.meta.json` 定因；若需改 Skill/提示词或调整 token 预算，属于行为变更，须先由用户拍板。
+

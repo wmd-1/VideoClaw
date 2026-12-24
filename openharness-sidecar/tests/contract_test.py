@@ -24,6 +24,7 @@ import urllib.error
 import urllib.request
 
 PASS_COUNT = 0
+APP_DIR = "/opt/oh-wrapper-src" if os.path.exists("/opt/oh-wrapper-src/app.py") else "/opt/oh-wrapper"
 
 
 def ok(name: str, detail: str = "") -> None:
@@ -61,15 +62,25 @@ def start_server(env_extra: dict, port: int) -> subprocess.Popen:
             env.pop(k, None)
         else:
             env[k] = str(v)
+    for pkey, baked in (("OH_SYSTEM_PROMPT_PATH", "/opt/oh-wrapper/prompts/system_zh.txt"), ("OH_TASK_TEMPLATE_PATH", "/opt/oh-wrapper/prompts/storyboard_task_zh.txt")):
+        cur = env.get(pkey, "")
+        if pkey not in env_extra and cur and not os.path.exists(cur):
+            env[pkey] = baked
+    # 重定向到临时文件而非 PIPE：避免中途不读管道导致缓冲区写满阻塞 uvicorn 事件循环
+    log_path = f"/tmp/oh_contract_server_{port}.log"
+    fh = open(log_path, "w", encoding="utf-8")
     proc = subprocess.Popen(
-        ["/opt/venv/bin/python", "-m", "uvicorn", "app:app", "--host", "127.0.0.1", "--port", str(port), "--app-dir", "/opt/oh-wrapper"],
-        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        ["/opt/venv/bin/python", "-m", "uvicorn", "app:app", "--host", "127.0.0.1", "--port", str(port), "--app-dir", APP_DIR],
+        env=env, cwd=APP_DIR, stdout=fh, stderr=subprocess.STDOUT,
     )
+    proc._log_fh = fh
+    proc._log_path = log_path
     base = f"http://127.0.0.1:{port}"
     deadline = time.time() + 60
     while time.time() < deadline:
         if proc.poll() is not None:
-            out = proc.stdout.read() if proc.stdout else ""
+            fh.flush()
+            out = open(log_path, encoding="utf-8").read() if os.path.exists(log_path) else ""
             raise RuntimeError(f"uvicorn exited early: {out[-1500:]}")
         try:
             code, body, _ = http("GET", base + "/healthz", timeout=3)
@@ -89,6 +100,9 @@ def stop_server(proc: subprocess.Popen) -> None:
     except Exception:
         proc.kill()
         proc.wait(timeout=5)
+    fh = getattr(proc, "_log_fh", None)
+    if fh is not None:
+        fh.close()
 
 
 def make_mock_oh(path: str) -> str:
@@ -155,6 +169,25 @@ if "SCENARIO_SLEEP" in prompt:
 
 if "SCENARIO_LONG" in prompt:
     time.sleep(120)
+
+if "SCENARIO_LITERAL_NL" in prompt:
+    # 字符串值内含真实换行（未转义 \n）的任务 JSON
+    raw_obj = '{"storyboard": {"episodes": [{"episode_number": 1, "segments": []}]}, "prompt_rewrite": {"items": [{"id": "s1", "rewritten_prompt": "第一行\n第二行"}]}}'
+    print(json.dumps({"type": "result", "text": raw_obj}))
+    sys.exit(0)
+
+if "SCENARIO_TRUNCATED_JSON" in prompt:
+    # 约 40k 字符的半截 JSON（模拟 max_tokens 截断）
+    raw_obj = '{"storyboard": {"episodes": [{"episode_number": 1, "segments": [' + '{"segment_id":"seg_01_01","content":"' + ("雨夜街道" * 10000)
+    print(json.dumps({"type": "result", "text": raw_obj}))
+    sys.exit(0)
+
+if "SCENARIO_PREFIX_TRUNC" in prompt:
+    raw_obj = '好的，结果如下：\n{"storyboard": {"episodes": [{"episode_number": 1, "segments": [' + '{"segment_id":"seg_01_01","content":"' + ("雨夜街道" * 10000)
+    print(json.dumps({"type": "result", "text": raw_obj}))
+    sys.exit(0)
+
+print("mock normal stderr secret=" + (os.environ.get("OPENAI_API_KEY") or ""), file=sys.stderr, flush=True)
 
 task = {"storyboard": {"episodes": []}, "prompt_rewrite": {"items": []}, "cleaning_report": {"ignored": []}, "self_check": {}, "echo_key": api_key}
 print(json.dumps({"type": "result", "text": json.dumps(task)}))
@@ -243,14 +276,15 @@ def main() -> None:
 
         # 非 0 退出、空文本、坏 JSON → 502 且不透传 stderr / 凭据
         for tag, scenario in (("non_zero_exit", "SCENARIO_FAIL_EXIT"), ("empty_text_rc0", "SCENARIO_EMPTY"), ("bad_json", "SCENARIO_BAD_JSON")):
-            code, body, raw = http("POST", base + "/storyboard-rewrite", {"script_text": f"{scenario} test", "options": {"timeout": 20}})
+            rid_f = f"ct_fail_{tag}"
+            code, body, raw = http("POST", base + "/storyboard-rewrite", {"request_id": rid_f, "script_text": f"{scenario} test", "options": {"timeout": 20}})
             assert code == 502 and (body.get("detail") or {}).get("code") == "oh_failed", (code, body)
             assert "sk-secret-mock-credential-xyz" not in raw and "fatal error token=" not in raw
             ok(f"6.2 failure_502_{tag}")
 
         # 超时终止进程组（含孙进程 sleep 300）
         t0 = time.time()
-        code, body, _ = http("POST", base + "/storyboard-rewrite", {"script_text": "SCENARIO_SLEEP", "options": {"timeout": 2}}, timeout=20)
+        code, body, _ = http("POST", base + "/storyboard-rewrite", {"request_id": "ct_timeout_log", "script_text": "SCENARIO_SLEEP", "options": {"timeout": 2}}, timeout=20)
         dt = time.time() - t0
         assert code == 504 and (body.get("detail") or {}).get("code") == "timeout", (code, body)
         time.sleep(0.5)
@@ -258,6 +292,9 @@ def main() -> None:
         assert left == 0, f"超时后仍有残留子进程: {left}"
         assert dt < 8, dt
         ok("6.2 timeout_504_kills_process_group", f"dt={dt:.1f}s")
+        # 超时路径同样落盘 meta 并记录 termination_reason
+        tmeta = json.load(open("/logs/openharness/oh-ct_timeout_log.meta.json", encoding="utf-8"))
+        assert tmeta.get("termination_reason") == "timeout", tmeta
 
         # 并发限制 max=2
         if os.path.exists("/tmp/oh_concurrency_state.json"):
@@ -311,10 +348,82 @@ def main() -> None:
         ok("6.2 client_disconnect_kills_child")
 
         # 正常返回不含明文凭据（wrapper 对输出做脱敏）
-        code, body, raw = http("POST", base + "/storyboard-rewrite", {"script_text": "normal ok", "options": {"timeout": 10}})
+        code, body, raw = http("POST", base + "/storyboard-rewrite", {"request_id": "ct_ok_log", "script_text": "normal ok", "options": {"timeout": 10}})
         assert code == 200 and isinstance(body.get("result"), dict)
         assert "sk-secret-mock-credential-xyz" not in raw
         ok("6.2 success_200_and_secret_redacted")
+
+        # 日志落盘核对：成功写 stdout/stderr/meta 且 stderr 中密钥脱敏；解析失败额外写 result_text.txt；运行日志文件非空
+        ok_err = open("/logs/openharness/oh-ct_ok_log.stderr.log", encoding="utf-8").read()
+        ok_out = open("/logs/openharness/oh-ct_ok_log.stdout.log", encoding="utf-8").read()
+        ok_meta = json.load(open("/logs/openharness/oh-ct_ok_log.meta.json", encoding="utf-8"))
+        assert "mock normal stderr secret=***REDACTED***" in ok_err and "sk-secret-mock-credential-xyz" not in (ok_err + ok_out), ok_err
+        assert ok_meta.get("parse_ok") is True and ok_meta.get("rc") == 0, ok_meta
+        rt = open("/logs/openharness/oh-ct_fail_bad_json.result_text.txt", encoding="utf-8").read()
+        assert rt == "I cannot produce JSON right now", rt[:80]
+        fmeta = json.load(open("/logs/openharness/oh-ct_fail_bad_json.meta.json", encoding="utf-8"))
+        assert fmeta.get("parse_ok") is False, fmeta
+        import glob as _glob
+        sidecar_logs = _glob.glob("/logs/openharness/sidecar-*.log")
+        assert sidecar_logs and any(os.path.getsize(p) > 0 for p in sidecar_logs), sidecar_logs
+        ok("log_files_persisted_and_redacted")
+
+        # 解析器容错与截断识别边界单测（经 mock HTTP 调用）
+        code, body, raw = http("POST", base + "/storyboard-rewrite", {"request_id": "ct_literal_nl", "script_text": "SCENARIO_LITERAL_NL", "options": {"timeout": 10}})
+        assert code == 200 and body["result"]["storyboard"]["episodes"][0]["episode_number"] == 1, (code, body)
+        code, body, _ = http("POST", base + "/storyboard-rewrite", {"request_id": "ct_trunc", "script_text": "SCENARIO_TRUNCATED_JSON", "options": {"timeout": 10}})
+        assert code == 502 and "截断" in (body.get("detail") or {}).get("message", ""), (code, body)
+        assert "sk-secret-mock-credential-xyz" not in open("/logs/openharness/oh-ct_trunc.result_text.txt", encoding="utf-8").read()
+        sys.path.insert(0, APP_DIR)
+        from oh_json import extract_task_json
+        wrapped, wdiag = extract_task_json('{"result": {"storyboard": {"episodes": []}, "prompt_rewrite": {"items": []}}}')
+        assert wrapped and "storyboard" in wrapped and wrapped is not None, wdiag
+        md_text, mdiag = extract_task_json("# 分镜方案\n" + "第一镜：雨夜街道。" * 5000)
+        assert md_text is None and mdiag.get("suspected_truncation") is False, mdiag.get("suspected_truncation")
+        ok("parser_strict_false_wrap_and_truncation_detection")
+
+        # 审核补充：前导说明文字 + 半截 JSON 判为疑似截断并留存 result_text；长/特殊 rid 哈希后缀防撞名
+        code, body, _ = http("POST", base + "/storyboard-rewrite", {"request_id": "ct_prefix_trunc", "script_text": "SCENARIO_PREFIX_TRUNC", "options": {"timeout": 10}})
+        assert code == 502 and "截断" in (body.get("detail") or {}).get("message", ""), (code, body)
+        rt2 = open("/logs/openharness/oh-ct_prefix_trunc.result_text.txt", encoding="utf-8").read()
+        assert rt2.startswith("好的，结果如下：\n{") and len(rt2) > 39000, len(rt2)
+        pmeta = json.load(open("/logs/openharness/oh-ct_prefix_trunc.meta.json", encoding="utf-8"))
+        assert pmeta.get("diag", {}).get("suspected_truncation") is True, pmeta.get("diag")
+        sys.path.insert(0, APP_DIR)
+        import app as _wrapper_app
+        assert (_wrapper_app.__file__ or "").startswith(APP_DIR), _wrapper_app.__file__
+        r1 = _wrapper_app._safe_log_token("same-prefix-" + "a" * 100 + "1")
+        r2 = _wrapper_app._safe_log_token("same-prefix-" + "a" * 100 + "2")
+        assert r1 != r2 and len(r1) <= 64, (r1, r2)
+        ok("parser_prefix_truncation_and_rid_collision_safe")
+
+        # 加固 Task 2：{"result": [task]} 数组包装（含前导/尾部说明文字）不被 skip 优化漏掉且能解出任务对象
+        inner_task = '{"storyboard": {"episodes": [{"episode_number": 1, "segments": []}]}, "prompt_rewrite": {"items": []}}'
+        t_arr, d_arr = extract_task_json('{"result": [' + inner_task + ']}')
+        assert t_arr is not None and "storyboard" in t_arr, d_arr
+        t_pa, d_pa = extract_task_json('说明文字：\n{"result": [' + inner_task + ']}\n尾部说明')
+        assert t_pa is not None and "storyboard" in t_pa and d_pa.get("candidate_mode") == "raw_decode_task", d_pa
+        ok("parser_array_wrapper_and_list_key_scan")
+
+        # 加固 Task 1：系统提示词文件缺失时启动 ERROR 告警、/healthz 报 degraded + prompts_ok=false 且 POST 503
+        pp = free_port()
+        p_bad_prompt_env = dict(mock_env)
+        p_bad_prompt_env["OH_SYSTEM_PROMPT_PATH"] = "/tmp/oh_missing_system_prompt_for_contract.txt"
+        if os.path.exists(p_bad_prompt_env["OH_SYSTEM_PROMPT_PATH"]):
+            os.remove(p_bad_prompt_env["OH_SYSTEM_PROMPT_PATH"])
+        proc_bp = start_server(p_bad_prompt_env, pp)
+        try:
+            code, hz, _ = http("GET", f"http://127.0.0.1:{pp}/healthz")
+            assert code == 200 and hz.get("status") == "degraded" and hz.get("prompts_ok") is False, hz
+            code, body, _ = http("POST", f"http://127.0.0.1:{pp}/storyboard-rewrite", {"script_text": "ok", "options": {"timeout": 5}})
+            assert code == 503 and (body.get("detail") or {}).get("code") == "model_not_configured" and "提示词模板未就绪" in (body.get("detail") or {}).get("message", ""), (code, body)
+        finally:
+            stop_server(proc_bp)
+        time.sleep(0.2)
+        import glob as _glob2
+        log_txt = "\n".join(open(p, encoding="utf-8").read() for p in _glob2.glob("/logs/openharness/sidecar-*.log"))
+        assert "提示词模板未就绪" in log_txt, "startup error log not found"
+        ok("prompt_files_missing_degraded_503")
     finally:
         stop_server(proc)
 

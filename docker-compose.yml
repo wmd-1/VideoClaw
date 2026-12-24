@@ -171,10 +171,12 @@ services:
 
   openharness:
     # 仅新增 Sidecar 服务：不暴露宿主机/公网端口，只对 compose 内网后端开放。
+    # 代码/提示词/Skill 按目录只读挂载（镜像仅提供依赖环境）：改代码后 docker compose restart openharness 即可生效，无需重构建镜像。
     image: video-claw-openharness:latest
     pull_policy: never
     container_name: video-claw-openharness
     restart: unless-stopped
+    entrypoint: ["/opt/venv/bin/python", "-m", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8002", "--app-dir", "/opt/oh-wrapper-src"]
     environment:
       OH_MODEL: "${OH_MODEL:-}"
       OH_BASE_URL: "${OH_BASE_URL:-}"
@@ -184,6 +186,15 @@ services:
       OH_MAX_CONCURRENCY: "${OH_MAX_CONCURRENCY:-2}"
       OH_MAX_TURNS: "${OH_MAX_TURNS:-12}"
       OH_MAX_TOKENS: "${OH_MAX_TOKENS:-65536}"
+      OH_LOG_DIR: "${OH_LOG_DIR:-/logs/openharness}"
+      OH_SYSTEM_PROMPT_PATH: "/opt/sidecar-prompts/prompt_rewrite/system_zh.txt"
+      OH_TASK_TEMPLATE_PATH: "/opt/sidecar-prompts/openharness/storyboard_task_zh.txt"
+    # wrapper 运行日志与每次 oh -p 的 stdout/stderr/meta 落宿主机 data/logs/openharness（随 data 一起迁移）
+    volumes:
+      - ./data/logs/openharness:/logs/openharness
+      - ./openharness-sidecar:/opt/oh-wrapper-src:ro
+      - ./video-claw/video-claw/backend/prompts:/opt/sidecar-prompts:ro
+      - ./skills/videoclaw-ref2va-storyboard:/root/.openharness/skills/videoclaw-ref2va-storyboard:ro
     expose:
       - "8002"
 
