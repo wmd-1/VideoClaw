@@ -110,6 +110,14 @@ def make_mock_oh(path: str) -> str:
 import json, os, subprocess, sys, time, fcntl
 
 argv = sys.argv[1:]
+
+def emit_result(text_str):
+    if "--output-format" in argv and argv[argv.index("--output-format") + 1] == "stream-json":
+        if text_str:
+            print(json.dumps({"type": "assistant_delta", "text": text_str}, ensure_ascii=False), flush=True)
+        print(json.dumps({"type": "assistant_complete", "text": text_str}, ensure_ascii=False), flush=True)
+    else:
+        print(json.dumps({"type": "result", "text": text_str}, ensure_ascii=False), flush=True)
 if "--dry-run" in argv:
     print(json.dumps({
         "mode": "dry-run",
@@ -124,23 +132,30 @@ api_key = ""
 if "--api-key" in argv:
     api_key = argv[argv.index("--api-key") + 1]
 
+if "SCENARIO_TRACE" in prompt:
+    print(json.dumps({"type": "tool_started", "tool_name": "read_file", "tool_input": {"path": "/skill/ref-en.txt"}}, ensure_ascii=False), flush=True)
+    print(json.dumps({"type": "tool_completed", "tool_name": "read_file", "output": "ref guide content", "is_error": False}), flush=True)
+    print(json.dumps({"type": "system", "message": "自检完成\n第二行说明"}), flush=True)
+    emit_result(json.dumps({"storyboard": {"episodes": []}, "prompt_rewrite": {"items": []}}, ensure_ascii=False))
+    sys.exit(0)
+
 if "SCENARIO_CHECK_ENV_KEY" in prompt:
     # 凭据必须经环境变量到达子进程，且不出现在 argv
     env_key = os.environ.get("OPENAI_API_KEY") or os.environ.get("ANTHROPIC_API_KEY") or ""
     if "--api-key" in argv or not env_key:
-        print(json.dumps({"type": "result", "text": json.dumps({"env_ok": False})}))
+        emit_result(json.dumps({"env_ok": False}))
         sys.exit(0)
-    print(json.dumps({"type": "result", "text": json.dumps({"env_ok": True, "key_echo": env_key, "max_tokens_env": os.environ.get("OPENHARNESS_MAX_TOKENS")})}))
+    emit_result(json.dumps({"env_ok": True, "key_echo": env_key, "max_tokens_env": os.environ.get("OPENHARNESS_MAX_TOKENS")}))
     sys.exit(0)
 
 if "SCENARIO_FAIL_EXIT" in prompt:
     print("fatal error token=" + api_key, file=sys.stderr)
     sys.exit(7)
 if "SCENARIO_EMPTY" in prompt:
-    print(json.dumps({"type": "result", "text": ""}))
+    emit_result("")
     sys.exit(0)
 if "SCENARIO_BAD_JSON" in prompt:
-    print(json.dumps({"type": "result", "text": "I cannot produce JSON right now"}))
+    emit_result("I cannot produce JSON right now")
     sys.exit(0)
 
 if "SCENARIO_COUNT" in prompt:
@@ -170,27 +185,38 @@ if "SCENARIO_SLEEP" in prompt:
 if "SCENARIO_LONG" in prompt:
     time.sleep(120)
 
+if "DURATION_ESTIMATE_TASK" in prompt:
+    if "DUR_BAD_OUTPUT" in prompt:
+        emit_result("模型没有按约定给出秒数")
+        sys.exit(0)
+    if "DUR_SLOW_SCRIPT" in prompt:
+        child = subprocess.Popen(["sleep", "300"])
+        time.sleep(300)
+    dur_obj = {"estimated_total_seconds": 88, "low_seconds": 85, "high_seconds": 90, "rationale": "合并同镜头画面与提示词描述后评估", "scenes": [{"name": "场景一", "seconds": 13}], "episode_seconds": [{"episode_number": 1, "seconds": 88}]}
+    emit_result(json.dumps(dur_obj, ensure_ascii=False))
+    sys.exit(0)
+
 if "SCENARIO_LITERAL_NL" in prompt:
     # 字符串值内含真实换行（未转义 \n）的任务 JSON
     raw_obj = '{"storyboard": {"episodes": [{"episode_number": 1, "segments": []}]}, "prompt_rewrite": {"items": [{"id": "s1", "rewritten_prompt": "第一行\n第二行"}]}}'
-    print(json.dumps({"type": "result", "text": raw_obj}))
+    emit_result(raw_obj)
     sys.exit(0)
 
 if "SCENARIO_TRUNCATED_JSON" in prompt:
     # 约 40k 字符的半截 JSON（模拟 max_tokens 截断）
     raw_obj = '{"storyboard": {"episodes": [{"episode_number": 1, "segments": [' + '{"segment_id":"seg_01_01","content":"' + ("雨夜街道" * 10000)
-    print(json.dumps({"type": "result", "text": raw_obj}))
+    emit_result(raw_obj)
     sys.exit(0)
 
 if "SCENARIO_PREFIX_TRUNC" in prompt:
     raw_obj = '好的，结果如下：\n{"storyboard": {"episodes": [{"episode_number": 1, "segments": [' + '{"segment_id":"seg_01_01","content":"' + ("雨夜街道" * 10000)
-    print(json.dumps({"type": "result", "text": raw_obj}))
+    emit_result(raw_obj)
     sys.exit(0)
 
 print("mock normal stderr secret=" + (os.environ.get("OPENAI_API_KEY") or ""), file=sys.stderr, flush=True)
 
 task = {"storyboard": {"episodes": []}, "prompt_rewrite": {"items": []}, "cleaning_report": {"ignored": []}, "self_check": {}, "echo_key": api_key}
-print(json.dumps({"type": "result", "text": json.dumps(task)}))
+emit_result(json.dumps(task))
 '''
     with open(path, "w") as fh:
         fh.write(mock_code)
@@ -417,6 +443,9 @@ def main() -> None:
             assert code == 200 and hz.get("status") == "degraded" and hz.get("prompts_ok") is False, hz
             code, body, _ = http("POST", f"http://127.0.0.1:{pp}/storyboard-rewrite", {"script_text": "ok", "options": {"timeout": 5}})
             assert code == 503 and (body.get("detail") or {}).get("code") == "model_not_configured" and "提示词模板未就绪" in (body.get("detail") or {}).get("message", ""), (code, body)
+            # 时长评估不依赖分镜任务模板与 Skill：分镜模板缺失时仍可用
+            code_d, body_d, _ = http("POST", f"http://127.0.0.1:{pp}/duration-estimate", {"script_text": "DUR 样例", "options": {"timeout": 10}})
+            assert code_d == 200 and (body_d.get("result") or {}).get("estimated_total_seconds") == 88, (code_d, body_d)
         finally:
             stop_server(proc_bp)
         time.sleep(0.2)
@@ -424,6 +453,45 @@ def main() -> None:
         log_txt = "\n".join(open(p, encoding="utf-8").read() for p in _glob2.glob("/logs/openharness/sidecar-*.log"))
         assert "提示词模板未就绪" in log_txt, "startup error log not found"
         ok("prompt_files_missing_degraded_503")
+
+        # /duration-estimate：正常返回与 task_kind 落盘、422/502/504 与失败 result_text 落盘
+        code, body, _ = http("POST", base + "/duration-estimate", {"request_id": "ct_dur_ok", "script_text": "第1场 夜晚", "options": {"timeout": 20}})
+        assert code == 200 and (body.get("result") or {}).get("estimated_total_seconds") == 88 and body["result"].get("low_seconds") == 85, (code, body)
+        dmeta = json.load(open("/logs/openharness/oh-ct_dur_ok.meta.json", encoding="utf-8"))
+        assert dmeta.get("task_kind") == "duration_estimate" and dmeta.get("parse_ok") is True, dmeta
+        ok("duration_estimate_200_and_task_kind_logs")
+
+        code, _, _ = http("POST", base + "/duration-estimate", {"script_text": "  "})
+        assert code == 422, code
+        code, body, _ = http("POST", base + "/duration-estimate", {"request_id": "ct_dur_bad", "script_text": "DUR_BAD_OUTPUT", "options": {"timeout": 20}})
+        assert code == 502 and (body.get("detail") or {}).get("code") == "oh_failed", (code, body)
+        assert open("/logs/openharness/oh-ct_dur_bad.result_text.txt", encoding="utf-8").read() == "模型没有按约定给出秒数"
+        code, body, _ = http("POST", base + "/duration-estimate", {"request_id": "ct_dur_to", "script_text": "DUR_SLOW_SCRIPT", "options": {"timeout": 2}}, timeout=20)
+        assert code == 504 and (body.get("detail") or {}).get("code") == "timeout", (code, body)
+        time.sleep(0.4)
+        assert count_proc("sleep 300") == 0
+        ok("duration_estimate_422_502_504_and_kills_group")
+
+        # oh -p 中间过程日志：stream-json 实时事件、人类可读 process.log 与 meta 索引
+        code, body, _ = http("POST", base + "/storyboard-rewrite", {"request_id": "ct_trace", "script_text": "SCENARIO_TRACE", "options": {"timeout": 20}})
+        assert code == 200 and isinstance(body.get("result"), dict), (code, body)
+        proc_log = open("/logs/openharness/oh-ct_trace.process.log", encoding="utf-8").read()
+        assert "工具调用 read_file" in proc_log and "工具返回 read_file" in proc_log and "自检完成 第二行说明" in proc_log and "\n第二行说明" not in proc_log and "[结束]" in proc_log, proc_log[:400]
+        # stdout.log 为可读多行格式化 JSON（非单行转义信封）
+        stdout_pretty = open("/logs/openharness/oh-ct_trace.stdout.log", encoding="utf-8").read()
+        assert "storyboard" in json.loads(stdout_pretty) and "\n  " in stdout_pretty and "\\n" not in stdout_pretty[:120], stdout_pretty[:150]
+        # sidecar 总日志对纯文本轮次也有 [oh-process] 助手轮次完成记录，且无 pending task 警告
+        import glob as _g3
+        side_txt = "\n".join(open(f, encoding="utf-8").read() for f in _g3.glob("/logs/openharness/sidecar-*.log"))
+        assert "[oh-process]" in side_txt and "助手轮次完成" in side_txt, "missing assistant_complete in sidecar log"
+        for srv_log in _g3.glob("/tmp/oh_contract_server_*.log"):
+            srv_txt = open(srv_log, encoding="utf-8").read()
+            assert "Task was destroyed but it is pending" not in srv_txt, srv_log
+        stream_lines = [json.loads(ln) for ln in open("/logs/openharness/oh-ct_trace.stream.jsonl", encoding="utf-8").read().splitlines() if ln.strip()]
+        assert any(x.get("type") == "tool_started" for x in stream_lines) and any(x.get("type") == "assistant_delta" for x in stream_lines), len(stream_lines)
+        tmeta2 = json.load(open("/logs/openharness/oh-ct_trace.meta.json", encoding="utf-8"))
+        assert tmeta2.get("log_files", {}).get("process_log") and tmeta2.get("log_files", {}).get("stream_jsonl"), tmeta2.get("log_files")
+        ok("oh_stream_json_intermediate_process_logs")
     finally:
         stop_server(proc)
 

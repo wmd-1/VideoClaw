@@ -138,6 +138,8 @@ openharness:
   max_turns: 12
   max_concurrency: 2
   max_script_chars: 5000
+  # 弱校验整任务修正重试次数（0–5，默认 2；单次推理很慢的模型可设 0 或 1）
+  max_retries: 2
 
 # 自定义模型注册：通过 provider 引用上面的供应商；types 取值 llm/vlm/t2i/i2i/video；
 # concurrency 缺省 1（本地单卡服务最保守）；model 为实际请求的模型名，按部署修改。

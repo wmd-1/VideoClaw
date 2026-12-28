@@ -1207,6 +1207,7 @@ class ScriptWriterAgent(AgentInterface):
 
         self._report_progress("剧本导入", "正在组装结构化剧本...", 90)
         raw_limit = 200000
+        oh_est_result = None
         if is_oh_mode:
             # openharness 模式：跳过 script_cleaning 规则清洗与模型裁决，直接对归一原文
             # 组装最小结构化产物；llm_starts / heading_mapping 均已是原文行号，不经 line_map 换算。
@@ -1355,7 +1356,50 @@ class ScriptWriterAgent(AgentInterface):
             if per_episode:
                 meta["target_duration_by_episode"] = per_episode
         artifact.pop("source_episode_count", None)
-        estimate = script_estimate.refresh_artifact(artifact)
+        if is_oh_mode:
+            # openharness 模式时长估算交由 OpenHarness 通读全本评估（不沿用未清洗逐行单位累加）
+            self._report_progress("剧本导入", "正在由 OpenHarness 评估整本剧本时长...", 94)
+            try:
+                from config import Config
+                from core.openharness_client import OpenHarnessClient, OpenHarnessError
+                oh_timeout = min(120.0, max(20.0, float(getattr(Config, "OPENHARNESS_TIMEOUT", 600) or 600)))
+                oh_client = OpenHarnessClient(
+                    base_url=getattr(Config, "OPENHARNESS_BASE_URL", "http://openharness:8002"),
+                    timeout=oh_timeout,
+                    max_concurrency=int(getattr(Config, "OPENHARNESS_MAX_CONCURRENCY", 2) or 2),
+                )
+                # 外部网关偶发返回空文本/瞬断时重试一次（共最多 2 次），仍失败才降级纯台词估算
+                for _attempt in range(2):
+                    try:
+                        oh_resp = await oh_client.estimate_duration(
+                            script_text=str((artifact.get("meta") or {}).get("original_text") or raw_text),
+                            session_id=sid,
+                            timeout=oh_timeout,
+                            cancellation_check=self.cancellation_check,
+                        )
+                        cand = (oh_resp or {}).get("result")
+                        if isinstance(cand, dict) and cand.get("estimated_total_seconds"):
+                            oh_est_result = cand
+                            break
+                    except OpenHarnessError as exc:
+                        self._check_cancel()
+                        logger.warning("[ScriptImport] OpenHarness 时长评估第 %s 次失败: %s", _attempt + 1, str(exc)[:200])
+            except Exception as exc:  # noqa: BLE001
+                self._check_cancel()
+                logger.warning("[ScriptImport] OpenHarness 时长评估异常，回退纯台词估算: %s", str(exc)[:200])
+            if oh_est_result is None:
+                logger.warning("[ScriptImport] OpenHarness 时长评估未获得结果，回退纯台词估算")
+            # meta.target_duration_seconds 语义为「每集目标」：无用户/剧本明确目标时不把整本总时长写入，
+            # 置 None 并标记 estimated（由 script_estimate 按每集各自参考目标判定并汇总顶层 status）。
+            if resolved_target.get("source") == duration_target.SOURCE_DEFAULT:
+                meta["target_duration_seconds"] = None
+                meta["target_duration_source"] = "estimated"
+            if oh_est_result is not None:
+                estimate = script_estimate.apply_oh_duration_estimate(artifact, oh_est_result)
+            else:
+                estimate = script_estimate.refresh_artifact(artifact)
+        else:
+            estimate = script_estimate.refresh_artifact(artifact)
         self._report_progress(
             "剧本导入", f"正文预估约 {estimate.get('total', 0)}s", 95
         )

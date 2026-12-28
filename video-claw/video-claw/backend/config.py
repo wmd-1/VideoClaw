@@ -155,6 +155,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "max_concurrency": 2,
         # 实测校准：max_tokens=65536 时 4667 字（42 片段）完整输出且弱校验一次通过；0 表示不限
         "max_script_chars": 5000,
+        # 弱校验整任务修正重试次数（0–5，默认 2）；单次推理很慢的模型可设 0 或 1 避免长时间盲重试
+        "max_retries": 2,
     },
     "custom_models": [],
 }
@@ -191,6 +193,7 @@ def _normalize_openharness_section(section: Dict[str, Any]) -> None:
         ("max_turns", 1, 20),
         ("max_concurrency", 1, 4),
         ("max_script_chars", 0, 2_000_000),
+        ("max_retries", 0, 5),
     ):
         try:
             value = int(section.get(key, defaults[key]))
@@ -436,7 +439,7 @@ ENV_H3_REWRITE_PATTERN = re.compile(
 )
 ENV_REFERENCE_GENERATION_PATTERN = re.compile(r"^VC_REFERENCE_GENERATION__(ENABLE)$")
 ENV_OPENHARNESS_PATTERN = re.compile(
-    r"^VC_OPENHARNESS__(ENABLED|BASE_URL|TIMEOUT|MAX_TURNS|MAX_CONCURRENCY|MAX_SCRIPT_CHARS)$"
+    r"^VC_OPENHARNESS__(ENABLED|BASE_URL|TIMEOUT|MAX_TURNS|MAX_CONCURRENCY|MAX_SCRIPT_CHARS|MAX_RETRIES)$"
 )
 ENV_MODEL_KEYS = {
     "VC_MODEL_LLM": "llm",
@@ -1304,6 +1307,7 @@ class Config:
     OPENHARNESS_MAX_TURNS = _get(CONFIG, "openharness.max_turns", 12)
     OPENHARNESS_MAX_CONCURRENCY = _get(CONFIG, "openharness.max_concurrency", 2)
     OPENHARNESS_MAX_SCRIPT_CHARS = _get(CONFIG, "openharness.max_script_chars", 5000)
+    OPENHARNESS_MAX_RETRIES = _get(CONFIG, "openharness.max_retries", 2)
 
     BASE_DIR = str(BASE_DIR)
     CODE_DIR = os.path.join(BASE_DIR, "code")
@@ -1425,6 +1429,7 @@ class Config:
         cls.OPENHARNESS_MAX_TURNS = _get(clean, "openharness.max_turns", 12)
         cls.OPENHARNESS_MAX_CONCURRENCY = _get(clean, "openharness.max_concurrency", 2)
         cls.OPENHARNESS_MAX_SCRIPT_CHARS = _get(clean, "openharness.max_script_chars", 5000)
+        cls.OPENHARNESS_MAX_RETRIES = _get(clean, "openharness.max_retries", 2)
 
         cls.DATABASE = _get(clean, "database", {})
         cls.STORAGE = _get(clean, "storage", {})

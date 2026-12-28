@@ -799,18 +799,22 @@ def merge_characters(
     explicit: List[dict],
     inferred: Optional[List[dict]] = None,
     exclude_names: Optional[Iterable[str]] = None,
+    protected_names: Optional[Iterable[str]] = None,
 ) -> List[dict]:
-    """显式设定优先；模型只补缺失字段，同名/合写/标题同名不重复。"""
+    """显式设定优先；模型只补缺失字段，同名/合写/标题同名不重复（有台词/角色段证据的同名角色豁免）。"""
     excluded = {
         str(name).strip() for name in (exclude_names or []) if str(name).strip()
+    }
+    protected = {
+        str(name).strip() for name in (protected_names or []) if str(name).strip()
     }
 
     def _is_excluded(name: str) -> bool:
         text = str(name or "").strip()
         if not text:
             return True
-        # 只排除与片名完全相同的条目；片名中包含的产品/机构主体必须保留
-        return text in excluded
+        # 只排除与片名完全相同且无角色证据的条目；有台词说话人或显式角色段证据的同名角色必须保留
+        return text in excluded and text not in protected
 
     inferred_by_name: dict = {}
     for item in inferred or []:
@@ -942,8 +946,18 @@ def build_import_artifact(
     )
     annotations = annotate_lines(lines, candidates, cast_range)
     spans = build_scene_spans(lines, candidates, setting_by_heading_line)
+    # 片名与角色同名时：仅豁免在原文中确有台词说话人前缀或显式角色段条目的名字，纯片名幻觉仍排除
+    speaker_names: set[str] = set()
+    for raw_line in lines:
+        m = _DIALOGUE_RE.match(str(raw_line or "").strip())
+        if m:
+            spk = m.group(1).strip()
+            if spk and not spk.startswith("【"):
+                speaker_names.add(spk)
+    explicit_names = {str(c.get("name") or "").strip() for c in explicit_cast}
     characters = merge_characters(
-        explicit_cast, inferred_characters, exclude_names=[title]
+        explicit_cast, inferred_characters, exclude_names=[title],
+        protected_names=(speaker_names | explicit_names),
     )
     settings = merge_settings(inferred_settings)
 

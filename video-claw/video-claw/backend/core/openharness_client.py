@@ -169,6 +169,101 @@ class OpenHarnessClient:
             raise OpenHarnessError("oh_failed", "OpenHarness 响应缺少 result 对象")
         return body
 
+    async def estimate_duration(
+        self,
+        *,
+        script_text: str,
+        session_id: str = "",
+        timeout: float = 120.0,
+        request_id: str = "",
+        cancellation_check: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, Any]:
+        """调用 Sidecar /duration-estimate 让 OpenHarness 通读全本评估时长；成功返回 {result, meta}。
+
+        失败抛 OpenHarnessError；由调用方决定是否降级为兜底估算。
+        """
+        if not self.base_url:
+            raise OpenHarnessError("model_not_configured", "OpenHarness 服务地址未配置")
+        timeout_s = max(10.0, float(timeout or 120))
+        http_timeout = timeout_s + 20.0
+        rid = str(request_id or uuid.uuid4().hex)
+        payload = {
+            "session_id": str(session_id or ""),
+            "request_id": rid,
+            "script_text": str(script_text or ""),
+            "options": {"timeout": timeout_s, "max_turns": 3},
+        }
+        sem = _get_semaphore(self.max_concurrency)
+        if cancellation_check and cancellation_check():
+            await self._notify_cancel(rid)
+            raise RuntimeError("Agent [OpenHarnessDuration] cancelled by user")
+
+        async with sem:
+            if cancellation_check and cancellation_check():
+                await self._notify_cancel(rid)
+                raise RuntimeError("Agent [OpenHarnessDuration] cancelled by user")
+            http_client = httpx.AsyncClient(base_url=self.base_url, timeout=http_timeout, transport=self._transport)
+            post_task = asyncio.create_task(http_client.post("/duration-estimate", json=payload))
+            watcher_task = None
+            cancelled_by_signal = {"flag": False}
+            if cancellation_check is not None:
+                async def _watch_cancel() -> None:
+                    while not post_task.done():
+                        if cancellation_check():
+                            cancelled_by_signal["flag"] = True
+                            post_task.cancel()
+                            return
+                        await asyncio.sleep(0.2)
+                watcher_task = asyncio.create_task(_watch_cancel())
+            try:
+                resp = await asyncio.wait_for(post_task, timeout=http_timeout + 5.0)
+            except asyncio.CancelledError:
+                if not post_task.done():
+                    post_task.cancel()
+                try:
+                    await asyncio.shield(self._safe_cancel(rid))
+                except Exception:  # noqa: BLE001
+                    pass
+                if cancelled_by_signal["flag"] or (cancellation_check and cancellation_check()):
+                    raise RuntimeError("Agent [OpenHarnessDuration] cancelled by user") from None
+                raise
+            except (httpx.TimeoutException, asyncio.TimeoutError) as exc:
+                if not post_task.done():
+                    post_task.cancel()
+                await self._safe_cancel(rid)
+                raise OpenHarnessError("timeout", f"OpenHarness 时长评估超时（超过 {timeout_s:g}s）") from exc
+            except httpx.HTTPError as exc:
+                await self._safe_cancel(rid)
+                raise OpenHarnessError("unavailable", f"无法连接 OpenHarness 服务：{type(exc).__name__}") from exc
+            finally:
+                if watcher_task is not None:
+                    watcher_task.cancel()
+                    try:
+                        await watcher_task
+                    except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                        # CancelledError 在 Python 3.8+ 属于 BaseException，必须显式捕获，否则会逃逸取消整个导入任务
+                        pass
+                try:
+                    await http_client.aclose()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        if resp.status_code != 200:
+            code = _CODE_BY_STATUS.get(resp.status_code, "oh_failed")
+            detail = self._safe_error_detail(resp)
+            raise OpenHarnessError(
+                code,
+                f"OpenHarness 时长评估失败（HTTP {resp.status_code}，{code}）：{detail}",
+                resp.status_code,
+            )
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise OpenHarnessError("protocol_error", "OpenHarness 时长评估响应不是合法 JSON") from exc
+        if not isinstance(body, dict) or not isinstance(body.get("result"), dict):
+            raise OpenHarnessError("oh_failed", "OpenHarness 时长评估响应缺少 result 对象")
+        return body
+
     @staticmethod
     def _safe_error_detail(resp: httpx.Response) -> str:
         try:

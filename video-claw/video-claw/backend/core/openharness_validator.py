@@ -39,6 +39,33 @@ def _compact(text: Any) -> str:
     return "".join(str(text or "").split())
 
 
+_QUOTE_TRANS = str.maketrans({"“": '"', "”": '"', "‘": "'", "’": "'"})
+_TRAILING_PUNCT = "。！？!?；;，,、：:．. \t\r\n"
+
+
+def _norm_quotes(text: Any) -> str:
+    """弯引号归一为直引号（模型常把原文英文直引号自动排版成中文弯引号）。"""
+    return str(text or "").translate(_QUOTE_TRANS)
+
+
+def _compact_norm(text: Any) -> str:
+    return _compact(_norm_quotes(text))
+
+
+def _content_contains_note(content: str, source_text: str) -> Optional[str]:
+    """返回 None 表示通过；返回字符串表示宽容命中的 soft note（None 之外的 None 值语义见调用处）。"""
+    if source_text in content:
+        return ""
+    norm_ct = _compact_norm(content)
+    norm_src = _compact_norm(source_text)
+    if norm_src and norm_src in norm_ct:
+        return "source_text 经去空白/弯直引号归一后包含于 content"
+    core_src = norm_src.rstrip(_TRAILING_PUNCT)
+    if len(core_src) >= 4 and core_src in norm_ct:
+        return "source_text 末尾标点被续写替换（主体文字在 content 中原样保留）"
+    return None
+
+
 def expected_segment_picture_paths(artifacts: Dict[str, Any], segment: Dict[str, Any]) -> List[str]:
     """按与视频入参一致的顺序与上限计算该段参考图路径列表。
 
@@ -103,7 +130,7 @@ def validate_openharness_output(
         elif not str(entry.get("reason") or "").strip():
             add("ignored_list", f"cleaning_report.ignored[{idx}] 缺少 reason")
         else:
-            compact_ig = _compact(entry["text"])
+            compact_ig = _compact_norm(entry["text"])
             if compact_ig:
                 ignored_texts.add(compact_ig)
 
@@ -161,6 +188,7 @@ def validate_openharness_output(
     allowed_chars = set(allowed_character_names or set()) | manifest_chars
 
     compact_orig = _compact(original_text)
+    norm_orig = _compact_norm(original_text)
     cursor = 0
 
     for seg, seg_id in segments_flat:
@@ -198,22 +226,28 @@ def validate_openharness_output(
             if not source_text.strip():
                 add("source_empty", f"镜头 {s_idx} source_text 为空", seg_id)
                 continue
-            if source_text not in content:
-                add("content_missing_source", f"镜头 {s_idx} content 未逐字包含 source_text", seg_id)
+            ct_note = _content_contains_note(content, source_text)
+            if ct_note is None:
+                add("content_missing_source", f"镜头 {s_idx} content 未包含 source_text 主体（禁止改写原句）", seg_id)
+            elif ct_note:
+                soft_notes.append(f"{seg_id} 镜头{s_idx} content 宽容包含：{ct_note}")
             compact_src = _compact(source_text)
+            norm_src = _compact_norm(source_text)
             for ig in ignored_texts:
-                if compact_src == ig or (len(ig) >= 6 and ig in compact_src):
+                if norm_src == ig or (len(ig) >= 6 and ig in norm_src):
                     add("ignored_as_source", f"镜头 {s_idx} source_text 属于忽略清单文本", seg_id)
                     break
-            pos = compact_orig.find(compact_src, cursor)
+            pos = norm_orig.find(norm_src, cursor)
             if pos < 0:
-                first_pos = compact_orig.find(compact_src)
+                first_pos = norm_orig.find(norm_src)
                 if first_pos >= 0 and first_pos < cursor:
                     add("source_order", f"镜头 {s_idx} source_text 在原文中的位置早于前序镜头（时序回退）", seg_id)
                 else:
                     add("source_not_found", f"镜头 {s_idx} source_text 无法在 meta.original_text 定位: {source_text[:40]!r}", seg_id)
             else:
                 cursor = pos
+                if compact_src and compact_src not in compact_orig:
+                    soft_notes.append(f"{seg_id} 镜头{s_idx} source_text 经弯直引号归一后在原文定位（仅引号排版差异）")
 
         total_shot = sum(durations)
         if not (5.0 <= total_shot <= 15.0):

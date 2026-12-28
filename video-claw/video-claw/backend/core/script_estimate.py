@@ -7,7 +7,14 @@
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+_NON_SPEECH_LABELS = {
+    "画面", "ai提示词", "ai 提示词", "提示词", "配乐／音效", "配乐/音效", "配乐", "音效",
+    "字幕", "过渡", "制作提示", "制作说明", "镜头", "整体风格", "风格", "声音设计",
+}
+_SPOKEN_LINE_RE = re.compile(r"^\s*([^:：\n]{1,24}?)(?:[（(][^）)\n]{0,40}[）)])?[:：]\s*(.+)$")
 
 from core import duration_target
 
@@ -105,18 +112,47 @@ def _target_overrides(meta: Dict[str, Any]) -> Dict[str, int]:
     return overrides
 
 
-def refresh_artifact(artifact: Dict[str, Any]) -> Dict[str, Any]:
-    """把手改后的估算与判定写回剧本 meta；返回写入的结构。"""
+def _is_openharness_import(artifact: Any) -> bool:
     if not isinstance(artifact, dict):
-        return {}
-    meta = artifact.setdefault("meta", {})
-    target = duration_target.clamp_target_seconds(meta.get("target_duration_seconds"))
-    estimate = estimate_artifact(
-        artifact,
-        target_seconds=target,
-        targets_by_episode=_target_overrides(meta),
-    )
-    meta["duration_estimate"] = estimate
+        return False
+    meta = artifact.get("meta") if isinstance(artifact.get("meta"), dict) else {}
+    summary = meta.get("import_summary") if isinstance(meta.get("import_summary"), dict) else {}
+    return str(summary.get("mode") or "") == "openharness"
+
+
+def _spoken_seconds_for_content(content: str) -> Tuple[int, int]:
+    """仅按说话台词字数估算语速秒数（不把画面描述/AI提示词/配乐说明重复计入）。"""
+    total = 0
+    spoken_lines = 0
+    for raw in str(content or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("【") or line.startswith("#"):
+            continue
+        m = _SPOKEN_LINE_RE.match(line)
+        if not m:
+            continue
+        speaker = m.group(1).strip()
+        if speaker in _NON_SPEECH_LABELS or speaker.lower() in _NON_SPEECH_LABELS:
+            continue
+        spoken = m.group(2)
+        n_chars = len(re.findall(r"[A-Za-z0-9\u4e00-\u9fff]", spoken))
+        if n_chars <= 0:
+            continue
+        total += max(2, int(round(n_chars / 4.5)))
+        spoken_lines += 1
+    return total, spoken_lines
+
+
+def dialogue_fallback_total(artifact: Dict[str, Any]) -> int:
+    """供 oh 导入计算无 OH 结果时的粗略参考目标秒数。"""
+    total = 0
+    for ep in artifact.get("episodes") or []:
+        if isinstance(ep, dict):
+            total += _spoken_seconds_for_content(str(ep.get("content") or ""))[0]
+    return total
+
+
+def _write_duration_check(meta: Dict[str, Any], estimate: Dict[str, Any], target: Optional[int]) -> None:
     per_episode = [
         {
             "episode_number": item.get("episode_number"),
@@ -132,11 +168,145 @@ def refresh_artifact(artifact: Dict[str, Any]) -> Dict[str, Any]:
         "status": estimate["status"],
         "target_seconds": target,
         "target_source": str(meta.get("target_duration_source") or ""),
-        # 顶层保持总时长口径；界面“每集”展示读取 per_episode，避免把 2 集合计当每集。
         "estimate_seconds": estimate["total"],
         "minimum_seconds": estimate["minimum"],
         "episode_count": len(per_episode),
         "per_episode": per_episode,
         "timecode_seconds": meta.get("target_duration_global_seconds"),
     }
+
+
+def _aggregate_status(per_ep: List[Dict[str, Any]]) -> str:
+    statuses = [item["status"] for item in per_ep if item.get("status") and item.get("status") != "unknown"]
+    if "over" in statuses:
+        return "over"
+    if "under" in statuses:
+        return "under"
+    if statuses:
+        return "ok"
+    return "unknown"
+
+
+def apply_oh_duration_estimate(artifact: Dict[str, Any], result: Dict[str, Any]) -> Dict[str, Any]:
+    """把 OpenHarness 全本时长评估结果写入 meta.duration_estimate / duration_check。
+
+    多集语义与原生一致：meta.target_duration_seconds 是每集基础目标（可为 None），
+    逐集应用 target_duration_by_episode 覆盖后比较；顶层 status 由 per_episode 汇总。
+    """
+    meta = artifact.setdefault("meta", {})
+    raw_total = max(1, int(result.get("estimated_total_seconds") or 1))
+    episodes = [ep for ep in (artifact.get("episodes") or []) if isinstance(ep, dict)]
+    ep_map: Dict[int, int] = {}
+    for item in (result.get("episode_seconds") or []):
+        if isinstance(item, dict) and item.get("episode_number") is not None:
+            try:
+                val = int(item.get("seconds") or 0)
+            except (TypeError, ValueError):
+                continue
+            if val > 0:
+                ep_map[int(item["episode_number"])] = val
+    weights = [max(1, len(str(ep.get("content") or ""))) for ep in episodes]
+    weight_sum = sum(weights) or 1
+    ep_totals: List[int] = []
+    if len(episodes) == 1:
+        ep_totals = [raw_total]
+    else:
+        for idx, ep in enumerate(episodes):
+            ep_no = ep.get("episode_number")
+            try:
+                key_no = int(ep_no)
+            except (TypeError, ValueError):
+                key_no = -1
+            fallback_ep = max(1, int(round(raw_total * weights[idx] / weight_sum)))
+            ep_totals.append(ep_map.get(key_no) or fallback_ep)
+    total = sum(ep_totals) if ep_totals else raw_total
+    ratio = (total / raw_total) if raw_total else 1.0
+    low = max(1, min(int(round(int(result.get("low_seconds") or raw_total) * ratio)), total))
+    high = max(total, int(round(int(result.get("high_seconds") or raw_total) * ratio)))
+
+    base_target = duration_target.clamp_target_seconds(meta.get("target_duration_seconds"))
+    overrides = _target_overrides(meta)
+    per_ep: List[Dict[str, Any]] = []
+    for idx, ep in enumerate(episodes):
+        ep_no = ep.get("episode_number")
+        ep_total = ep_totals[idx]
+        explicit_target = overrides.get(str(ep_no), base_target)
+        compare_target = explicit_target if explicit_target is not None else ep_total
+        per_ep.append({
+            "episode_number": ep_no,
+            "total": ep_total,
+            "minimum": max(1, int(round(low * ep_total / total))),
+            "lines": 0,
+            "target_seconds": explicit_target,
+            "status": duration_target.classify_duration(ep_total, compare_target),
+        })
+    estimate = {
+        "total": total,
+        "low": low,
+        "high": high,
+        "minimum": low,
+        "status": _aggregate_status(per_ep),
+        "per_episode": per_ep,
+        "confidence": "openharness_llm",
+        "method": "openharness",
+        "rationale": str(result.get("rationale") or "")[:600],
+        "scenes": result.get("scenes") if isinstance(result.get("scenes"), list) else [],
+    }
+    meta["duration_estimate"] = estimate
+    _write_duration_check(meta, estimate, base_target)
+    return estimate
+
+
+def _refresh_oh_fallback(artifact: Dict[str, Any]) -> Dict[str, Any]:
+    """oh 模式手动编辑或无 OH 结果时的兜底：仅按台词字数，逐集比较各自目标，不把总和写入每集目标。"""
+    meta = artifact.setdefault("meta", {})
+    episodes = [ep for ep in (artifact.get("episodes") or []) if isinstance(ep, dict)]
+    base_target = duration_target.clamp_target_seconds(meta.get("target_duration_seconds"))
+    overrides = _target_overrides(meta)
+    per_ep: List[Dict[str, Any]] = []
+    total = 0
+    for ep in episodes:
+        sec, n_lines = _spoken_seconds_for_content(str(ep.get("content") or ""))
+        total += sec
+        ep_no = ep.get("episode_number")
+        explicit_target = overrides.get(str(ep_no), base_target)
+        compare_target = explicit_target if explicit_target is not None else sec
+        per_ep.append({
+            "episode_number": ep.get("episode_number"),
+            "total": sec,
+            "minimum": max(1, int(round(sec * 0.85))),
+            "lines": n_lines,
+            "target_seconds": explicit_target,
+            "status": duration_target.classify_duration(sec, compare_target),
+        })
+    estimate = {
+        "total": total,
+        "low": int(total * 0.85),
+        "high": int(total * 1.2),
+        "minimum": int(total * 0.85),
+        "status": _aggregate_status(per_ep),
+        "per_episode": per_ep,
+        "confidence": "rule_fallback",
+        "method": "dialogue_fallback",
+    }
+    meta["duration_estimate"] = estimate
+    _write_duration_check(meta, estimate, base_target)
+    return estimate
+
+
+def refresh_artifact(artifact: Dict[str, Any]) -> Dict[str, Any]:
+    """把手改后的估算与判定写回剧本 meta；返回写入的结构。"""
+    if not isinstance(artifact, dict):
+        return {}
+    if _is_openharness_import(artifact):
+        return _refresh_oh_fallback(artifact)
+    meta = artifact.setdefault("meta", {})
+    target = duration_target.clamp_target_seconds(meta.get("target_duration_seconds"))
+    estimate = estimate_artifact(
+        artifact,
+        target_seconds=target,
+        targets_by_episode=_target_overrides(meta),
+    )
+    meta["duration_estimate"] = estimate
+    _write_duration_check(meta, estimate, target)
     return estimate

@@ -373,7 +373,12 @@ class OpenHarnessStoryboardAgent(AgentInterface):
 
         last_violations: List[Dict[str, Any]] = []
         last_task: Optional[Dict[str, Any]] = None
-        for attempt in range(MAX_CORRECTION_RETRIES + 1):
+        try:
+            from config import Config as _Cfg
+            max_retries = max(0, min(5, int(getattr(_Cfg, "OPENHARNESS_MAX_RETRIES", MAX_CORRECTION_RETRIES) if getattr(_Cfg, "OPENHARNESS_MAX_RETRIES", MAX_CORRECTION_RETRIES) is not None else MAX_CORRECTION_RETRIES)))
+        except (TypeError, ValueError):
+            max_retries = MAX_CORRECTION_RETRIES
+        for attempt in range(max_retries + 1):
             self._check_cancel()
             extra_instructions = (
                 self._format_retry_section(last_violations, last_task)
@@ -387,7 +392,7 @@ class OpenHarnessStoryboardAgent(AgentInterface):
                 "max_turns": max_turns,
                 "timeout": int(timeout_s),
             }
-            label = "调用智能体进行分镜与提示词改写" if attempt == 0 else f"第 {attempt}/{MAX_CORRECTION_RETRIES} 次整任务修正重试"
+            label = "调用智能体进行分镜与提示词改写" if attempt == 0 else f"第 {attempt}/{max_retries} 次整任务修正重试"
             self._report_progress("智能分镜改写", f"{label}（预计 1–3 分钟）...", 20)
 
             heartbeat_stop = asyncio.Event()
@@ -450,17 +455,22 @@ class OpenHarnessStoryboardAgent(AgentInterface):
                 }
             last_violations = violations or [{"code": "structure", "message": "输出不是有效 JSON 对象"}]
             last_task = task if isinstance(task, dict) else {}
-            if attempt < MAX_CORRECTION_RETRIES:
+            if attempt < max_retries:
                 logger.info(
                     "[OpenHarnessStoryboard] session=%s weak validation failed on attempt %d/%d, retrying whole task with %d violations: %s",
-                    sid, attempt + 1, MAX_CORRECTION_RETRIES, len(last_violations),
+                    sid, attempt + 1, max_retries, len(last_violations),
                     sorted({str(v.get("code")) for v in last_violations}),
                 )
 
         codes = sorted({str(v.get("code")) for v in last_violations})
         sample = "；".join(str(v.get("message") or "") for v in last_violations[:5])
+        if max_retries == 0:
+            raise RuntimeError(
+                f"OpenHarness 分镜与提示词输出未通过弱校验（已按配置不启用修正重试，违规类型：{', '.join(codes)}）。"
+                f"未写入任何产物。示例问题：{sample}"
+            )
         raise RuntimeError(
-            f"OpenHarness 分镜与提示词输出经 {MAX_CORRECTION_RETRIES} 次整任务修正重试仍未通过弱校验"
+            f"OpenHarness 分镜与提示词输出经 {max_retries} 次整任务修正重试仍未通过弱校验"
             f"（违规类型：{', '.join(codes)}）。未写入任何产物。示例问题：{sample}"
         )
 

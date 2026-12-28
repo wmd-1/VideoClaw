@@ -27,7 +27,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from oh_json import parse_oh_stdout
+from oh_json import parse_duration_estimate_stdout, parse_oh_stdout
 from verify_skill import verify_skill
 
 logging.basicConfig(level=os.environ.get("OH_LOG_LEVEL", "INFO"))
@@ -175,17 +175,23 @@ def _persist_run_logs(safe_rid: str, run_state: Dict[str, Any]) -> Dict[str, str
         out_path = base + ".stdout.log"
         err_path = base + ".stderr.log"
         meta_path = base + ".meta.json"
+        # stdout.log 直接存可读的格式化 JSON 正文（解析成功）或未转义原文（解析失败），不存带转义的单行信封
+        readable_out = run_state.get("readable_result_text")
+        if readable_out is None:
+            readable_out = run_state.get("result_text") if run_state.get("result_text") is not None else (run_state.get("stdout_text") or "")
         with open(out_path, "w", encoding="utf-8") as fh:
-            fh.write(_redact(run_state.get("stdout_text") or ""))
+            fh.write(_redact(str(readable_out)).rstrip("\n") + "\n")
         with open(err_path, "w", encoding="utf-8") as fh:
             fh.write(_redact(run_state.get("stderr_text") or ""))
         saved = {"stdout": out_path, "stderr": err_path, "meta": meta_path}
+        if isinstance(run_state.get("extra_log_files"), dict):
+            saved.update(run_state["extra_log_files"])
         if run_state.get("save_result_text") and run_state.get("result_text") is not None:
             rt_path = base + ".result_text.txt"
             with open(rt_path, "w", encoding="utf-8") as fh:
                 fh.write(_redact(str(run_state.get("result_text") or "")))
             saved["result_text"] = rt_path
-        meta = {k: v for k, v in run_state.items() if k not in ("stdout_text", "stderr_text", "result_text")}
+        meta = {k: v for k, v in run_state.items() if k not in ("stdout_text", "stderr_text", "result_text", "readable_result_text", "extra_log_files")}
         meta["log_files"] = saved
         meta["saved_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
         with open(meta_path, "w", encoding="utf-8") as fh:
@@ -345,6 +351,32 @@ async def cancel_storyboard_rewrite(request_id: str) -> Dict[str, Any]:
     return {"cancelled": True, "request_id": request_id}
 
 
+class DurationEstimateRequest(BaseModel):
+    session_id: str = ""
+    request_id: str = ""
+    script_text: str
+    options: Dict[str, Any] = Field(default_factory=dict)
+
+
+DURATION_SYSTEM_PROMPT = (
+    "你是专业影视时长评估助手。不调用任何工具，直接通读用户给出的剧本全文，一次性只输出要求的 JSON 对象，不要代码围栏。"
+)
+DURATION_ESTIMATE_PROMPT = """DURATION_ESTIMATE_TASK：请通读下面整本剧本，评估按正常影视节奏拍成片后的真实总时长（秒）。
+
+评估要求：
+1. 通读整篇剧情、场景划分、台词与动作，不要按“行数”机械相加。
+2. 同一场景/镜头的【画面】描述、【AI提示词】、镜头说明是对同一个画面的不同描述，只能计一次时间，不能重复累加；【配乐／音效】【字幕】【过渡】【制作提示】等制作说明本身不额外占时长（画面需要停留的时间计入对应镜头）。
+3. 说话台词按自然语速估算（中文约 4–4.5 字/秒，年长或情绪激动角色适当放缓）；现场对白与画外对白若同时发生只计一次；纯动作/转场/定帧镜头按真实动作所需时间估算（通常每镜头 3–6 秒）。
+4. 剧本自带的时长标注（如“全片约 X–Y 秒”“≤N秒”）仅作参考，请结合全文判断其合理性，给出更可信的总时长与上下限区间；若剧本为多集，另给 episode_seconds 按集秒数。
+
+只输出一个 JSON 对象（不含 Markdown 代码围栏）：
+{{"estimated_total_seconds": 整数秒, "low_seconds": 整数下限秒, "high_seconds": 整数上限秒, "rationale": "80字以内依据说明", "scenes": [{{"name": "场景名", "seconds": 整数秒}}], "episode_seconds": [{{"episode_number": 1, "seconds": 整数秒}}]}}
+
+【剧本全文】
+{script_text}
+"""
+
+
 @app.post("/storyboard-rewrite")
 async def storyboard_rewrite(body: StoryboardRewriteRequest, request: Request):
     script_text = str(body.script_text or "")
@@ -353,7 +385,44 @@ async def storyboard_rewrite(body: StoryboardRewriteRequest, request: Request):
     mode_opt = str((body.options or {}).get("input_mode") or "Ref2VA")
     if mode_opt != "Ref2VA":
         raise HTTPException(status_code=422, detail={"code": "invalid_request", "message": f"首期仅支持 Ref2VA，收到 {mode_opt}"})
+    sc = _check_service_ready()
+    rid = str(body.request_id or "").strip() or uuid.uuid4().hex
+    opts = body.options or {}
+    timeout_s = float(opts.get("timeout") or WRAPPER_TIMEOUT_DEFAULT)
+    max_turns = max(1, min(20, int(opts.get("max_turns") or OH_MAX_TURNS)))
+    prompt = _render_task_prompt(script_text, body.asset_manifest, str(opts.get("extra_instructions") or ""))
+    return await _execute_oh_job(
+        rid=rid, session_id=str(body.session_id or ""), script_text=script_text,
+        prompt=prompt, system_prompt=_build_system_prompt(), timeout_s=timeout_s, max_turns=max_turns,
+        request=request, sc=sc, task_kind="storyboard_rewrite", parser=parse_oh_stdout,
+    )
 
+
+@app.post("/duration-estimate")
+async def duration_estimate(body: DurationEstimateRequest, request: Request):
+    script_text = str(body.script_text or "")
+    if not script_text.strip():
+        raise HTTPException(status_code=422, detail={"code": "invalid_request", "message": "script_text 不能为空"})
+    # 时长评估不加载分镜 Skill 或分镜任务模板，只要求模型凭据已配置（自带评估提示词）
+    sc = getattr(app.state, "selfcheck", {}) or {}
+    if not (OH_MODEL and OH_BASE_URL and OH_API_KEY):
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "model_not_configured", "message": "OpenHarness 模型未配置（检查 OH_MODEL / OH_BASE_URL / OH_API_KEY）"},
+        )
+    opts = body.options or {}
+    timeout_s = max(5.0, min(600.0, float(opts.get("timeout") or float(os.environ.get("OH_DURATION_TIMEOUT", "120")))))
+    max_turns = max(1, min(5, int(opts.get("max_turns") or 3)))
+    return await _execute_oh_job(
+        rid=str(body.request_id or "").strip() or uuid.uuid4().hex,
+        session_id=str(body.session_id or ""), script_text=script_text,
+        prompt=DURATION_ESTIMATE_PROMPT.format(script_text=script_text), system_prompt=DURATION_SYSTEM_PROMPT,
+        timeout_s=timeout_s, max_turns=max_turns, request=request, sc=sc,
+        task_kind="duration_estimate", parser=parse_duration_estimate_stdout,
+    )
+
+
+def _check_service_ready() -> Dict[str, Any]:
     sc = getattr(app.state, "selfcheck", {}) or {}
     if not sc.get("prompts_ok", True):
         raise HTTPException(
@@ -365,16 +434,12 @@ async def storyboard_rewrite(body: StoryboardRewriteRequest, request: Request):
             status_code=503,
             detail={"code": "model_not_configured", "message": "OpenHarness 模型未配置或技能未正确加载（检查 OH_MODEL / OH_BASE_URL / OH_API_KEY 与 /healthz）"},
         )
+    return sc
 
-    rid = str(body.request_id or "").strip() or uuid.uuid4().hex
-    opts = body.options or {}
-    timeout_s = float(opts.get("timeout") or WRAPPER_TIMEOUT_DEFAULT)
-    max_turns = int(opts.get("max_turns") or OH_MAX_TURNS)
-    max_turns = max(1, min(20, max_turns))
-    extra_instructions = str(opts.get("extra_instructions") or "")
-    prompt = _render_task_prompt(script_text, body.asset_manifest, extra_instructions)
-    system_prompt = _build_system_prompt()
 
+async def _execute_oh_job(*, rid: str, session_id: str, script_text: str, prompt: str, system_prompt: str,
+                          timeout_s: float, max_turns: int, request: Request, sc: Dict[str, Any],
+                          task_kind: str, parser) -> Dict[str, Any]:
     started = time.monotonic()
     safe_rid = _safe_log_token(rid)
     work_dir = tempfile.mkdtemp(prefix=f"oh_{safe_rid[:12]}_", dir="/tmp")
@@ -383,10 +448,12 @@ async def storyboard_rewrite(body: StoryboardRewriteRequest, request: Request):
     _RUNNING[rid] = entry
     proc: Optional[asyncio.subprocess.Process] = None
     comm_task: Optional[asyncio.Task] = None
+    stderr_task: Optional[asyncio.Task] = None
     watchers: list[asyncio.Task] = []
     run_state: Dict[str, Any] = {
+        "task_kind": task_kind,
         "request_id": rid,
-        "session_id": str(body.session_id or ""),
+        "session_id": session_id,
         "model": OH_MODEL,
         "max_tokens": OH_MAX_TOKENS,
         "max_turns": max_turns,
@@ -402,6 +469,80 @@ async def storyboard_rewrite(body: StoryboardRewriteRequest, request: Request):
         "result_text": None,
         "save_result_text": False,
     }
+    stream_fh = None
+    proc_fh = None
+    collected_parts: list[str] = []
+    stream_path = os.path.join(OH_LOG_DIR, f"oh-{safe_rid}.stream.jsonl")
+    process_path = os.path.join(OH_LOG_DIR, f"oh-{safe_rid}.process.log")
+    try:
+        os.makedirs(OH_LOG_DIR, exist_ok=True)
+        stream_fh = open(stream_path, "w", encoding="utf-8")
+        proc_fh = open(process_path, "w", encoding="utf-8")
+        run_state["extra_log_files"] = {"process_log": process_path, "stream_jsonl": stream_path}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[log] 过程日志文件创建失败 rid=%s: %s", rid, type(exc).__name__)
+
+    def _record_stream_line(line: str) -> None:
+        safe_line = _redact(line)
+        if stream_fh is not None:
+            with suppress(Exception):
+                stream_fh.write(safe_line + "\n")
+                stream_fh.flush()
+        try:
+            ev = json.loads(line, strict=False)
+        except Exception:
+            ev = None
+        ts = time.strftime("%H:%M:%S")
+        summary = None
+        if isinstance(ev, dict):
+            etype = str(ev.get("type") or "")
+            if etype == "assistant_delta":
+                collected_parts.append(str(ev.get("text") or ""))
+                return
+            if etype == "tool_started":
+                tname = str(ev.get("tool_name") or "")
+                tinput = _redact(json.dumps(ev.get("tool_input"), ensure_ascii=False, default=str))[:500]
+                summary = f"{ts} → 工具调用 {tname} 输入: {tinput}"
+                logger.info("[oh-process] rid=%s 工具调用 %s", rid, tname)
+            elif etype == "tool_completed":
+                tname = str(ev.get("tool_name") or "")
+                tout = _redact(str(ev.get("output") or "")).replace("\n", " ⏎ ")[:600]
+                summary = f"{ts} ← 工具返回 {tname} is_error={bool(ev.get('is_error'))} 输出: {tout}"
+                logger.info("[oh-process] rid=%s 工具返回 %s err=%s", rid, tname, bool(ev.get("is_error")))
+            elif etype == "assistant_complete":
+                atxt = _redact(str(ev.get("text") or ""))
+                atxt_preview = atxt[:300].replace("\n", " ")
+                summary = f"{ts} ◆ 助手轮次完成（{len(atxt)}字）: {atxt_preview}"
+                logger.info("[oh-process] rid=%s 助手轮次完成（%d字）: %s", rid, len(atxt), atxt_preview[:160])
+            else:
+                msg = _redact(str(ev.get("message") or ev.get("phase") or etype)).replace("\n", " ").replace("\r", " ")[:600]
+                summary = f"{ts} [{etype}] {msg}"
+                logger.info("[oh-process] rid=%s %s: %s", rid, etype, msg[:160])
+        else:
+            summary = f"{ts} [raw] {_redact(line)[:500]}"
+        if proc_fh is not None and summary:
+            with suppress(Exception):
+                proc_fh.write(summary + "\n")
+                proc_fh.flush()
+
+    async def _pump_stdout_and_wait() -> tuple[bytes, bytes]:
+        try:
+            async for raw_line in proc.stdout:
+                sline = raw_line.decode("utf-8", "replace").rstrip("\r\n")
+                if sline.strip():
+                    _record_stream_line(sline)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[oh] stdout 流读取异常 rid=%s: %s", rid, type(exc).__name__)
+        try:
+            rc = await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except Exception:  # noqa: BLE001
+            rc = proc.returncode if proc.returncode is not None else -1
+        try:
+            err_bytes = await asyncio.wait_for(stderr_task, timeout=5.0)
+        except Exception:  # noqa: BLE001
+            err_bytes = b""
+        result_line = json.dumps({"type": "result", "text": "".join(collected_parts).strip()}, ensure_ascii=False)
+        return result_line.encode("utf-8"), err_bytes
 
     try:
         assert _SEMAPHORE is not None
@@ -415,7 +556,7 @@ async def storyboard_rewrite(body: StoryboardRewriteRequest, request: Request):
             started = time.monotonic()
             cmd = [
                 OH_BIN, "-p", prompt,
-                "--output-format", "json",
+                "--output-format", "stream-json",
                 "--append-system-prompt", system_prompt,
                 "--disallowed-tools", DISALLOWED_CLI,
                 "--max-turns", str(max_turns),
@@ -432,9 +573,11 @@ async def storyboard_rewrite(body: StoryboardRewriteRequest, request: Request):
                 start_new_session=True,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                limit=4 * 1024 * 1024,
             )
             entry["proc"] = proc
-            comm_task = asyncio.create_task(proc.communicate())
+            stderr_task = asyncio.create_task(proc.stderr.read())
+            comm_task = asyncio.create_task(_pump_stdout_and_wait())
             cancel_task = asyncio.create_task(entry["cancel_event"].wait())
 
             async def _watch_disconnect() -> bool:
@@ -493,7 +636,7 @@ async def storyboard_rewrite(body: StoryboardRewriteRequest, request: Request):
             logger.warning("[oh] non-zero exit=%s rid=%s stderr=%s", rc, rid, _redact(stderr_text)[-300:])
             raise HTTPException(status_code=502, detail={"code": "oh_failed", "message": f"oh 进程退出码非 0（exit={rc}）{hint}"})
 
-        task, parse_err, diag = parse_oh_stdout(stdout_text)
+        task, parse_err, diag = parser(stdout_text)
         if task is None:
             result_text = diag.pop("result_text", None)
             run_state.update({
@@ -521,6 +664,7 @@ async def storyboard_rewrite(body: StoryboardRewriteRequest, request: Request):
         # 防御性脱敏：确保任何字符串字段不含凭据
         serialized = _redact(json.dumps(task, ensure_ascii=False))
         clean_task = json.loads(serialized)
+        run_state["readable_result_text"] = json.dumps(clean_task, ensure_ascii=False, indent=2)
         return {
             "result": clean_task,
             "meta": {
@@ -550,9 +694,28 @@ async def storyboard_rewrite(body: StoryboardRewriteRequest, request: Request):
         shutil.rmtree(work_dir, ignore_errors=True)
         if run_state.get("elapsed_ms") is None or "elapsed_ms" not in run_state:
             run_state["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+        if proc_fh is not None:
+            with suppress(Exception):
+                proc_fh.write(
+                    f"[结束] rc={run_state.get('rc')} elapsed_ms={run_state.get('elapsed_ms')} "
+                    f"termination_reason={run_state.get('termination_reason') or '-'}\n"
+                )
+                proc_fh.flush()
+                proc_fh.close()
+        if stream_fh is not None:
+            with suppress(Exception):
+                stream_fh.flush()
+                stream_fh.close()
+        for extra_task in (stderr_task, comm_task):
+            if extra_task is not None and not extra_task.done():
+                extra_task.cancel()
+                with suppress(BaseException):
+                    await extra_task
         saved_logs = _persist_run_logs(safe_rid, run_state)
         if saved_logs:
             logger.info("[oh] run logs saved rid=%s meta=%s", rid, saved_logs.get("meta"))
+
+
 
 
 __all__ = ["app"]

@@ -806,7 +806,32 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
       )}
       <div className="flex-1 min-w-0 overflow-y-auto p-4 sm:p-6">
 
-        {durationCheck && durationCheck.status && durationCheck.status !== 'unknown' && (
+        {isUploadMode && (Boolean(durationCheck) || (importSummary?.removed_lines || 0) > 0) && (
+          <div className="mb-4 rounded-xl border border-blue-100 bg-blue-50/60 px-4 py-3 text-xs text-gray-700 flex flex-wrap items-center gap-3">
+            {durationCheck && Number.isFinite(Number(durationCheck.estimate_seconds)) && (
+              <span className="text-sm font-bold text-blue-700">预计总时长：约 {durationCheck.estimate_seconds}s</span>
+            )}
+            {importSummary && (importSummary.removed_lines || 0) > 0 && (
+              <button
+                onClick={() => setShowRemovedLines(!showRemovedLines)}
+                className="rounded border border-blue-200 bg-white px-2 py-1 text-xs"
+              >
+                查看被清理行（{importSummary.removed_lines}）
+              </button>
+            )}
+            {showRemovedLines && importSummary?.removed?.length ? (
+              <ul className="mt-2 w-full max-h-40 space-y-1 overflow-y-auto rounded bg-white/80 p-2">
+                {importSummary.removed.map((item, index) => (
+                  <li key={`${item.line}-${index}`} className="text-[11px]">
+                    第 {item.line ?? '-'} 行 · {item.reason || item.kind || '非正文'}：{item.text}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+        )}
+
+        {!isUploadMode && durationCheck && durationCheck.status && durationCheck.status !== 'unknown' && (
           <div className={`mb-4 rounded-xl border px-4 py-3 text-xs ${durationTone.panel}`}>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
               <span className="font-bold">
@@ -819,7 +844,9 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
                       ? '（剧本标注）'
                       : durationCheck.target_source === 'default'
                         ? '（默认）'
-                        : ''}
+                        : durationCheck.target_source === 'estimated'
+                          ? '（评估参考）'
+                          : ''}
               </span>
               <span>每集估算 {episodeEstimateDisplay}s</span>
               <span>每集最低可达 {episodeMinimumDisplay}s</span>
@@ -957,7 +984,7 @@ export default function ScriptStage({ state, sessionId, onConfirm, onIntervene, 
                       ? '标题结构'
                       : '无分段标记（整篇 1 集）'}
               {` · ${data.episodes?.length || 0} 集`}
-              {data.meta.target_duration_seconds ? ` · 目标 ${data.meta.target_duration_seconds} 秒` : ''}
+              {!isUploadMode && data.meta.target_duration_seconds ? ` · 目标 ${data.meta.target_duration_seconds} 秒` : ''}
             </p>
             {(data.episodes || []).some(ep => (ep.content || '').split('\n').filter(Boolean).length > 60) && (
               <p className="text-xs text-amber-600">

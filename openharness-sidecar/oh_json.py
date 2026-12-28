@@ -187,3 +187,83 @@ def parse_oh_stdout(stdout: str) -> Tuple[Optional[Dict[str, Any]], Optional[str
         diag["result_text"] = outer_text
         return None, diag.get("error") or "提取任务 JSON 失败", diag
     return task, None, diag
+
+
+def parse_duration_estimate_stdout(stdout: str) -> Tuple[Optional[Dict[str, Any]], Optional[str], Dict[str, Any]]:
+    """解析时长评估子进程输出：末行 type=result 的 text 中提取含有效总秒数的 JSON 对象。"""
+    lines = [ln for ln in str(stdout or "").splitlines() if ln.strip()]
+    diag: Dict[str, Any] = {}
+    if not lines:
+        return None, "stdout 为空", diag
+    try:
+        outer = json.loads(lines[-1], strict=False)
+    except Exception:
+        return None, "stdout 末行非合法 JSON", diag
+    if not isinstance(outer, dict) or outer.get("type") != "result":
+        return None, "stdout 末行不是 type=result 结果行", diag
+    raw_text = str(outer.get("text") or "")
+    raw = raw_text.strip()
+    diag = {"text_len": len(raw)}
+    if not raw:
+        diag["result_text"] = raw_text
+        return None, "result.text 为空", diag
+
+    candidates: List[Any] = []
+    try:
+        candidates.append(json.loads(raw, strict=False))
+    except Exception:
+        pass
+    if "```" in raw:
+        for bm in re.finditer(r"```(?:json|JSON)?\s*([\s\S]*?)```", raw):
+            try:
+                candidates.append(json.loads(bm.group(1).strip(), strict=False))
+            except Exception:
+                pass
+    decoder = json.JSONDecoder(strict=False)
+    for m in re.finditer(r'\{\s*"', raw):
+        try:
+            obj, _ = decoder.raw_decode(raw, m.start())
+            if isinstance(obj, dict):
+                candidates.append(obj)
+        except Exception:
+            continue
+
+    def _num(value: Any) -> Optional[float]:
+        if isinstance(value, bool):
+            return None
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return None
+        return num if num > 0 and num < 86400 else None
+
+    for obj in candidates:
+        if not isinstance(obj, dict):
+            continue
+        total = _num(obj.get("estimated_total_seconds", obj.get("estimated_seconds", obj.get("total_seconds"))))
+        if total is None:
+            continue
+        total_i = int(round(total))
+        low = _num(obj.get("low_seconds"))
+        high = _num(obj.get("high_seconds"))
+        low_i = int(round(low)) if low else max(1, int(total_i * 0.85))
+        high_i = int(round(high)) if high else int(total_i * 1.15) + 1
+        low_i = min(low_i, total_i)
+        high_i = max(high_i, total_i)
+        scenes = obj.get("scenes") if isinstance(obj.get("scenes"), list) else []
+        ep_secs = obj.get("episode_seconds") if isinstance(obj.get("episode_seconds"), list) else []
+        result = {
+            "estimated_total_seconds": total_i,
+            "low_seconds": low_i,
+            "high_seconds": high_i,
+            "rationale": str(obj.get("rationale") or obj.get("summary") or "")[:600],
+            "scenes": scenes[:40],
+            "episode_seconds": ep_secs[:50],
+        }
+        diag["candidate_mode"] = "duration_json"
+        return result, None, diag
+
+    diag["result_text"] = raw_text
+    diag["preview_head"] = raw[:120]
+    diag["preview_tail"] = raw[-120:]
+    return None, "时长评估输出缺少有效的 estimated_total_seconds", diag
