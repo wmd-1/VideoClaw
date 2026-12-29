@@ -75,6 +75,7 @@ def test_fresh_h3_used_and_item_not_modified():
     assert result["text"] == "H3 正文"
     assert result["source"] == "h3"
     assert result["freshness"] == "fresh"
+    assert result["mode"] == "I2VA"
     assert h3_item == snapshot, "视频阶段只能读，不得修改 H3 条目"
 
 
@@ -109,6 +110,40 @@ VIDEO_SEGMENT = {
     "segment_id": "seg_01_01", "segment_name": "第1集-片段1", "total_duration": 8,
     "shots": [{"content": "走进办公室", "duration": 8}],
 }
+
+
+def test_character_section_mode_aware_descriptions():
+    agent = VideoDirectorAgent()
+    seg = {"segment_id": "seg_01_01", "characters": ["小陈"],
+           "shots": [{"content": "走进办公室", "duration": 8}]}
+    ref_prompt = agent._assemble_prompt(
+        seg, "anime style,", ARTIFACTS["character_design"], video_data=None, mode="Ref2VA"
+    )
+    assert "- 小陈" in ref_prompt
+    assert "银行职员" not in ref_prompt
+    base_prompt = agent._assemble_prompt(
+        seg, "anime style,", ARTIFACTS["character_design"], video_data=None, mode="I2VA"
+    )
+    assert "- 小陈：银行职员" in base_prompt
+
+
+def test_final_prompt_description_fallback_mode_aware():
+    agent = VideoDirectorAgent()
+    seg = {"segment_id": "seg_01_01", "characters": ["小陈"],
+           "shots": [{"content": "走进办公室", "duration": 8}]}
+    base_res = {"text": "走进办公室", "source": "description", "freshness": "stale",
+                "stale_reasons": ["h3_absent"], "mode": "I2VA"}
+    prompt = agent._final_prompt(
+        seg, "anime style,", ARTIFACTS["character_design"], video_data=None,
+        prompt_rewrite_art=None, seg_id="seg_01_01", resolution=base_res,
+    )
+    assert "- 小陈：银行职员" in prompt
+    ref_res = dict(base_res, mode="Ref2VA")
+    prompt_ref = agent._final_prompt(
+        seg, "anime style,", ARTIFACTS["character_design"], video_data=None,
+        prompt_rewrite_art=None, seg_id="seg_01_01", resolution=ref_res,
+    )
+    assert "- 小陈" in prompt_ref and "银行职员" not in prompt_ref
 
 
 def test_final_prompt_description_uses_full_assembly():

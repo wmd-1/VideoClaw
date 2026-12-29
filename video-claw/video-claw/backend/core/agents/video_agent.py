@@ -312,7 +312,13 @@ class VideoDirectorAgent(AgentInterface):
             return self._extract_shot_section(video_data["description"])
         return self._format_shot_section(segment)
 
-    def _build_character_section(self, segment: dict, character_artifact: Optional[dict]) -> str:
+    def _build_character_section(self, segment: dict, character_artifact: Optional[dict],
+                                 mode: str = "Ref2VA") -> str:
+        """人物列表：按模式决定是否带角色描述。
+
+        - Ref2VA（有参考图集）：只列名称作对应关系，不拼描述（外观以参考图为准）；
+        - 基础模式（T2VA/I2VA/FL2VA/L2VA）：保留描述，与基础模式权威事实策略一致。
+        """
         characters = character_artifact.get("characters", []) if isinstance(character_artifact, dict) else []
         if not characters:
             return "人物列表：无"
@@ -328,11 +334,12 @@ class VideoDirectorAgent(AgentInterface):
                 selected_assets.append(asset)
                 seen.add(asset_key)
 
+        include_desc = str(mode or "").strip() != "Ref2VA"
         lines = []
         for asset in selected_assets:
             name = str(asset.get("name") or asset.get("id") or "").strip()
             desc = str(asset.get("description") or "").strip()
-            if name and desc:
+            if name and include_desc and desc:
                 lines.append(f"- {name}：{desc}")
             elif name:
                 lines.append(f"- {name}")
@@ -341,11 +348,12 @@ class VideoDirectorAgent(AgentInterface):
 
     def _assemble_prompt(self, segment: dict, style_prompt: str,
                          character_artifact: Optional[dict] = None,
-                         video_data: Optional[dict] = None) -> str:
+                         video_data: Optional[dict] = None,
+                         mode: str = "Ref2VA") -> str:
         """组装视频提示词
         格式：
         风格控制：用户选择的风格提示词, 电影质感
-        人物列表：从角色/场景设计阶段人物描述读取
+        人物列表：Ref2VA 仅列角色名称（外观以参考图为准）；基础模式带权威描述
         分镜列表：分镜1:[时长] content... 分镜2:[时长] content...
         """
         if video_data and "description" in video_data:
@@ -357,7 +365,7 @@ class VideoDirectorAgent(AgentInterface):
 
         return (
             f"风格控制：{style_prompt}\n"
-            f"{self._build_character_section(segment, character_artifact)}\n"
+            f"{self._build_character_section(segment, character_artifact, mode)}\n"
             f"{shot_section}\n"
             "不要生成字幕或水印"
         )
@@ -391,7 +399,8 @@ class VideoDirectorAgent(AgentInterface):
             source = str(resolution.get("source") or "")
             if source in ("h3", "manual"):
                 return str(resolution.get("text") or "")
-            return self._assemble_prompt(segment, style_prompt, character_artifact, video_data=video_data)
+            mode = str(resolution.get("mode") or "Ref2VA")
+            return self._assemble_prompt(segment, style_prompt, character_artifact, video_data=video_data, mode=mode)
         rewritten = self._lookup_rewritten_prompt(prompt_rewrite_art, seg_id)
         if rewritten:
             return rewritten
@@ -422,6 +431,8 @@ class VideoDirectorAgent(AgentInterface):
         # WF-04：读时派生需要事后重判，必须落本次实际使用的指纹与维度
         resolution["fingerprint"] = fingerprint
         resolution["dimensions"] = dimensions
+        # 透传当前模式，供 description 降级路径拼提示词时区分 Ref2VA/基础模式
+        resolution["mode"] = _mode
         return resolution
 
     def _get_style_keywords(self, session_data: dict) -> str:

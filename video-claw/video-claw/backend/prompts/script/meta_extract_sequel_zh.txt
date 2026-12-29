@@ -45,7 +45,7 @@
     {{
       "name": "新角色全名",
       "description": "外貌描写，要求参见【设计要求】",
-      "h3_description": "英文静态外观描述，供所有 H3 改写片段逐字复用",
+      "h3_description": "英文静态外观描述，供角色阶段出图使用（Ref2VA 改写不注入外观描述）",
       "voice_description": "英文稳定音色/说话方式，供所有台词片段复用；Logo 可为空",
       "role": "main/supporting/minor中的一种分类",
       "species": "人类 / 虚拟角色 / 卡通人物 / 拟人吉祥物 / Logo",

@@ -44,16 +44,19 @@ non_diegetic_music: ...
 ```
 
 Rules inside `rewritten_prompt`:
-- Follow `references/ref-en.txt` for label semantics: cite reference images via `<Subject N>` definitions (and standalone `<Picture N>` only when used as a concrete frame/composition anchor).
+- Follow `references/ref-en.txt` for label semantics UNLESS overridden by the project rules below (project rules take precedence over the guide's descriptive examples): cite reference images via `<Subject N>` definitions (and standalone `<Picture N>` only when used as a concrete frame/composition anchor).
+- **Project rule — appearance comes from reference images only**: character/setting appearance, hair, clothing, age features and environment come SOLELY from the reference images (use `参考图实际画面` grounding ONLY to understand what is actually visible and align actions/positions/composition; NEVER copy its appearance, clothing or environment wording into `subject_definitions` or any other section).
+- **Project rule — `subject_definitions` maps correspondence only**: write concise English mapping lines such as `<Subject 1> is the character "张阿姨" in <Picture 1>.` / `<Subject 2> is the setting "张阿姨家客厅" in <Picture 2>.`. NEVER write physical appearance, hair, clothing, age features, environment/prop details or voice timbre descriptions in `subject_definitions`.
+- **Project rule — no restating appearance in other sections**: in `summary`, `retention_analysis` and `detailed_description`, refer to characters/settings only through `<Subject N>` and describe actions, positions, expressions, composition, camera movement, lighting and sound cues; do NOT restate appearance, clothing or environment details (e.g. "beige sweater", "round glasses", "brick wall") and do NOT invent appearance beyond the reference images. `retention_analysis` states retention/transfer relations and shot occurrences only.
 - Multi-shot `detailed_description`: `[Shot 1]` has NO timestamp; every `[Shot N]` (N >= 2) starts with `At MM:SS.mmm` (e.g. `At 00:05.000`), strictly increasing and within the segment's `total_duration`.
 - State the segment target duration explicitly (e.g. `10 seconds` or timeline up to `10.00s`) matching the segment `total_duration`.
 - Use concrete visible/audible details (composition, subject position, action, camera movement, lighting, sound cues). Avoid vague style buzzwords and avoid plot-summary-only prose.
-- Reuse character appearance and voice consistently with the asset manifest; default unspecified ethnicity to Chinese (black hair, East Asian facial features).
+- Keep voice consistency with the manifest's `统一音色（voice_description）`: reuse the same voice timbre for every dialogue/off-screen line; only emotion, pace and volume may vary per shot. If no `voice_description` exists, keep the same natural voice as first appearance; default unspecified ethnicity to Chinese only when the reference image does not show it.
 
 ## Screenplay Fidelity and Ignored Content
 
 1. The screenplay in `【分镜脚本】` is the single source of truth.
-2. Do NOT change event order, omit valid plot/dialogue/action, or invent new plot, characters, clothing or appearance not grounded in the screenplay or asset manifest.
+2. Do NOT change event order, omit valid plot/dialogue/action, or invent new plot, characters, or appearance/clothing/environment details not grounded in the screenplay or reference images.
 3. Non-camera content — chapter titles (e.g. `第一幕`), `AI 提示词` blocks, production notes, author notes, formatting instructions, pure meta commentary — MUST NOT become a shot's `source_text`.
    - Record EVERY skipped non-camera text block in `cleaning_report.ignored` as `{"text": "<原文连续片段>", "reason": "<跳过原因>"}`.
    - Valuable visual descriptions inside non-camera blocks MAY be merged into an adjacent shot's `content`, but the skipped block itself is still recorded in `cleaning_report.ignored`.
@@ -73,7 +76,7 @@ Rules inside `rewritten_prompt`:
 ## Reference Image Numbering (`<Picture N>`) — Per-Segment Re-indexing
 
 Input numbering and output numbering are DIFFERENT:
-- **Input `<Asset N>`** in `【图片说明】` is a global manifest index identifying each selected asset and its visual description. NEVER write `<Asset N>` inside `rewritten_prompt`.
+- **Input `<Asset N>`** in `【图片说明】` is a global manifest index identifying each selected asset, its visible-image grounding (`参考图实际画面`) and voice (`统一音色`); it contains NO canned appearance description. NEVER write `<Asset N>` inside `rewritten_prompt`.
 - **Output `<Picture N>`** is local to ONE segment and follows the exact order of reference images that VideoClaw will pass to the video model for THAT segment:
   1. Selected setting image for `segment.location` (if present) comes FIRST.
   2. Selected character images for `segment.characters` in the exact order listed in `segment.characters` come NEXT.
@@ -161,3 +164,4 @@ Field notes:
 6. Six sections: every `rewritten_prompt` contains all six labels (`subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:`, `overall_soundscape:`, `non_diegetic_music:`) in order with non-empty content; `input_mode == "Ref2VA"`.
 7. Picture labels: `<Picture N>` indices per item are exactly `1..K` for that segment's capped reference list (max 4, scene dropped before characters on overflow), no `<Asset N>` inside prompts, `[Shot N]` timestamps well-formed (`At MM:SS.mmm`, `[Shot 1]` without timestamp).
 8. Pace: dialogue character count per segment is speakable within `total_duration` (roughly <= 5 Chinese chars/second); if slightly fast, adjust durations or note in `self_check.notes`.
+9. Appearance discipline: `subject_definitions` contains only `<Subject N>` ↔ `<Picture M>` correspondence (+ asset name/kind) with NO appearance/environment descriptions; no section restates physical appearance, clothing or environment details; voice follows `统一音色` consistently.

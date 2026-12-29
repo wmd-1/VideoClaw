@@ -118,8 +118,8 @@ def test_make_item_carries_input_fingerprint():
 
 FACTS_ARTIFACTS = {
     "characters": [
-        {"id": "c1", "name": "小陈", "description": "银行职员"},
-        {"id": "c2", "name": "小陈的同事", "description": "其他"},
+        {"id": "c1", "name": "小陈", "description": "银行职员", "voice_description": "沉稳中年男声"},
+        {"id": "c2", "name": "小陈的同事", "description": "其他", "voice_description": "年轻女声"},
     ],
     "settings": [{"id": "s1", "name": "支行办公室", "description": "办公室"}],
 }
@@ -136,8 +136,9 @@ def test_facts_use_the_same_matching_as_authoritative_context():
     ]
 
     context = PromptRewriteAgent._authoritative_context(segment, FACTS_ARTIFACTS)
-    assert "银行职员" in context
-    assert "其他" not in context
+    assert "小陈" in context and "支行办公室" in context
+    assert "沉稳中年男声" in context
+    assert "银行职员" not in context and "其他" not in context
 
 
 def test_unmatched_character_is_kept_in_both_facts_and_context():
@@ -149,7 +150,38 @@ def test_unmatched_character_is_kept_in_both_facts_and_context():
     assert unmatched and unmatched[0]["id"] == ""
 
     context = PromptRewriteAgent._authoritative_context(segment, FACTS_ARTIFACTS)
-    assert "- 路人甲" in context
+    assert "路人甲" in context
+
+
+def test_fingerprint_ignores_appearance_description_and_tracks_voice():
+    agent = PromptRewriteAgent()
+    base = agent._input_fingerprint(SEGMENT, "Ref2VA", [SEGMENT], {}, ARTIFACTS, {}, {})
+    changed_desc = copy.deepcopy(ARTIFACTS)
+    changed_desc["character_design"]["characters"][0]["description"] = "完全不同外观"
+    changed_desc["character_design"]["characters"][0]["h3_description"] = "totally different look"
+    changed_desc["character_design"]["settings"][0]["description"] = "完全不同场景"
+    assert agent._input_fingerprint(SEGMENT, "Ref2VA", [SEGMENT], {}, changed_desc, {}, {}) == base
+    changed_voice = copy.deepcopy(ARTIFACTS)
+    changed_voice["character_design"]["characters"][0]["voice_description"] = "低沉男声"
+    assert agent._input_fingerprint(SEGMENT, "Ref2VA", [SEGMENT], {}, changed_voice, {}, {}) != base
+
+
+def test_base_mode_facts_and_context_keep_description():
+    segment = {"id": "s1", "shot_content": "镜头", "duration": 8,
+               "characters": ["小陈"], "location": "支行办公室"}
+    facts = PromptRewriteAgent._authority_facts(segment, FACTS_ARTIFACTS, "I2VA")
+    char = next(item for item in facts if item["kind"] == "character")
+    assert char["description"] == "银行职员"
+    context = PromptRewriteAgent._authoritative_context(segment, FACTS_ARTIFACTS, "I2VA")
+    assert "银行职员" in context and "办公室" in context
+
+
+def test_fingerprint_base_mode_reacts_to_description():
+    agent = PromptRewriteAgent()
+    base = agent._input_fingerprint(SEGMENT, "I2VA", [SEGMENT], {}, ARTIFACTS, {}, {})
+    changed = copy.deepcopy(ARTIFACTS)
+    changed["character_design"]["characters"][0]["description"] = "完全不同外观"
+    assert agent._input_fingerprint(SEGMENT, "I2VA", [SEGMENT], {}, changed, {}, {}) != base
 
 
 def test_style_key_is_shared_and_defaults_to_empty():

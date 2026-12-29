@@ -9,7 +9,7 @@
      "mood": "影片情绪基调",
      "film_type": "介绍/宣传/营销 之一",
      "subject_mode": "人物故事/旁白描述 之一",
-     "characters": [{{"name": "名称", "description": "客观视觉描述", "h3_description": "英文静态外观描述，供 H3 改写复用", "voice_description": "英文稳定音色描述", "species": "人类/虚拟角色/卡通人物/拟人吉祥物/Logo", "asset_kind": "human / logo / other"}}],
+     "characters": [{{"name": "名称", "description": "客观视觉描述", "h3_description": "英文静态外观描述，供角色阶段出图使用（Ref2VA 改写不注入）", "voice_description": "英文稳定音色描述", "species": "人类/虚拟角色/卡通人物/拟人吉祥物/Logo", "asset_kind": "human / logo / other"}}],
      "settings": [{{"name": "地点", "description": "空间+光照+核心陈设"}}]
    }}
 2. 角色：只提取需要固定形象的真人、虚拟角色、卡通人物、拟人吉祥物；非人物主体只保留 Logo。普通动物、产品、电脑、终端、界面、建筑、地点、机构、群体角色不提取。

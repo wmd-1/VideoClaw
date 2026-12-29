@@ -60,7 +60,7 @@ STORYBOARD = {
 }
 
 CHARACTER_ART = {
-    "characters": [{"id": "c1", "name": "小陈", "description": "三十岁客户经理，深蓝西装"}],
+    "characters": [{"id": "c1", "name": "小陈", "description": "三十岁客户经理，深蓝西装", "voice_description": "沉稳中年男声"}],
     "settings": [
         {"id": "s1", "name": "支行办公室", "description": "米色墙面，长条会议桌"},
         {"id": "s2", "name": "支行大厅", "description": "大理石地面，玻璃门"},
@@ -77,19 +77,33 @@ def test_collect_segments_reads_location_and_legacy_setting():
     assert "setting" not in by_id["seg_01_02"]
 
 
-def test_authoritative_context_injects_matched_scene_description():
+def test_authoritative_context_keeps_names_and_voice_without_descriptions():
     text = PromptRewriteAgent._authoritative_context(
         {"characters": ["小陈"], "location": "支行办公室"}, CHARACTER_ART
     )
-    assert "三十岁客户经理，深蓝西装" in text
-    assert "米色墙面，长条会议桌" in text
-    # 不匹配的场景描述不得串入
+    assert "小陈" in text and "支行办公室" in text
+    assert "沉稳中年男声" in text
+    # 角色外观与场景描述只作用于角色阶段生成图片，不得进入改写上下文
+    assert "三十岁客户经理，深蓝西装" not in text
+    assert "米色墙面，长条会议桌" not in text
     assert "大理石地面" not in text
+    assert "外观一律以参考图实际画面为准" in text
+
+
+def test_authoritative_context_base_modes_keep_authority_descriptions():
+    base_seg = {"characters": ["小陈"], "location": "支行办公室"}
+    for mode in ("T2VA", "I2VA", "FL2VA", "L2VA"):
+        text = PromptRewriteAgent._authoritative_context(base_seg, CHARACTER_ART, mode)
+        assert "三十岁客户经理，深蓝西装" in text
+        assert "米色墙面，长条会议桌" in text
+        assert "沉稳中年男声" in text
+        assert "权威事实·角色与场景设定" in text
 
 
 def test_authoritative_context_matches_scene_by_stable_id():
     text = PromptRewriteAgent._authoritative_context({"characters": [], "location": "s2"}, CHARACTER_ART)
-    assert "大理石地面，玻璃门" in text
+    assert "支行大厅" in text
+    assert "大理石地面，玻璃门" not in text
 
 
 def test_authoritative_context_keeps_name_when_scene_unknown():
@@ -121,7 +135,7 @@ def test_first_frame_call_sites_use_helper():
     assert source.count("original_text=self._script_original_text(script_json)") == 2
 
 
-def test_authoritative_context_reuses_canonical_h3_appearance_and_voice():
+def test_authoritative_context_uses_voice_only_without_appearance():
     artifact = {
         "characters": [{
             "id": "c1",
@@ -133,11 +147,35 @@ def test_authoritative_context_reuses_canonical_h3_appearance_and_voice():
         "settings": [],
     }
     text = PromptRewriteAgent._authoritative_context({"characters": ["小陈"], "location": ""}, artifact)
-    assert "A 30-year-old Chinese bank manager" in text
     assert "A calm mid-pitched Chinese male voice" in text
-    # H3 描述之外，原始设定作为补充保留，避免漏掉剧本明确特征
-    assert "原始设定" in text
-    assert "旧中文描述" in text
+    assert "A 30-year-old Chinese bank manager" not in text
+    assert "旧中文描述" not in text
+    assert "原始设定" not in text
+
+
+def test_rewrite_prompt_files_enforce_subject_mapping_only():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "prompts"
+    sys_zh = (root / "prompt_rewrite" / "system_zh.txt").read_text(encoding="utf-8")
+    assert "Ref2VA" in sys_zh and "基础模式" in sys_zh
+    assert "subject_definitions` 只标识" in sys_zh
+    assert "一律以参考图" in sys_zh
+    assert "不提供可供复述的外观/环境文案" in sys_zh
+    assert "黑发、中国人面部特征" not in sys_zh
+    assert "基础模式的外观一致性通过逐字复用权威事实" in sys_zh
+    assert "基础模式（T2VA/I2VA/FL2VA/L2VA）：该栏用于对齐画面事实" in sys_zh
+    rewrite_zh = (root / "prompt_rewrite" / "rewrite_zh.txt").read_text(encoding="utf-8")
+    assert "不复述外貌" in rewrite_zh
+    assert "基础模式（T2VA/I2VA/FL2VA/L2VA）按权威事实" in rewrite_zh
+    judge = (root / "prompt_rewrite" / "judge_zh.txt").read_text(encoding="utf-8")
+    assert "Ref2VA 模式下外观是否完全以参考图实际内容为准" in judge
+    assert "基础模式下是否逐字复用" in judge
+    assert "Ref2VA 模式下不得因不复述角色外貌而扣分" in judge
+    task = (root / "openharness" / "storyboard_task_zh.txt").read_text(encoding="utf-8")
+    assert "subject_definitions` 只写" in task
+    assert "统一音色（voice_description）" in task
+    assert "不得抄入 `subject_definitions`" in task
 
 
 def test_duration_model_falls_back_without_pool_or_video_model(monkeypatch):

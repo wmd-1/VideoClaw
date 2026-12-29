@@ -183,14 +183,20 @@ def setting_description(location: str, settings: Sequence[Dict[str, Any]]) -> st
 
 
 def authority_facts(segment: Optional[Dict[str, Any]],
-                    character_artifact: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """本分镜的权威事实（与 `_authoritative_context` 同一匹配）。"""
+                    character_artifact: Optional[Dict[str, Any]],
+                    mode: str = "Ref2VA") -> List[Dict[str, Any]]:
+    """本分镜的权威事实（与 `_authoritative_context` 同一匹配）。
+
+    Ref2VA 等参考图集模式不纳入外观/环境描述（description）；基础模式（无参考图集）
+    保留 description/h3_description 作为外观依据，与 `_authoritative_context` 口径一致。
+    """
     segment = segment if isinstance(segment, dict) else {}
     artifact = character_artifact if isinstance(character_artifact, dict) else {}
     characters = artifact.get("characters", [])
     characters = characters if isinstance(characters, list) else []
     settings = artifact.get("settings", [])
     settings = settings if isinstance(settings, list) else []
+    include_desc = str(mode or "").strip() != "Ref2VA"
 
     facts: List[Dict[str, Any]] = []
     for name in segment.get("characters", []) or []:
@@ -201,28 +207,35 @@ def authority_facts(segment: Optional[Dict[str, Any]],
         )
         if entry is None:
             # 与 `_authoritative_context` 一致：未匹配到资产也会输出一行名称
-            facts.append({"kind": "character", "id": "", "name": str(name), "description": ""})
+            fact: Dict[str, Any] = {"kind": "character", "id": "", "name": str(name), "voice_description": ""}
+            if include_desc:
+                fact["description"] = ""
+            facts.append(fact)
             continue
-        facts.append({
+        fact = {
             "kind": "character",
             "id": entry.get("id"),
             "name": entry.get("name") or name,
-            "description": entry.get("description"),
-            "h3_description": entry.get("h3_description"),
             "voice_description": entry.get("voice_description"),
             "species": entry.get("species"),
-        })
+        }
+        if include_desc:
+            fact["description"] = entry.get("description")
+            fact["h3_description"] = entry.get("h3_description")
+        facts.append(fact)
     location = str(segment.get("location") or "").strip()
     if location:
         entry = setting_entry(location, settings)
         if entry is not None:
-            facts.append({
+            fact = {
                 "kind": "setting",
                 "id": entry.get("id") or entry.get("setting_id"),
                 "name": entry.get("name") or location,
-                "description": entry.get("description"),
                 "location": location,
-            })
+            }
+            if include_desc:
+                fact["description"] = entry.get("description")
+            facts.append(fact)
     return facts
 
 
@@ -267,7 +280,7 @@ def fingerprint_parts(segment: Dict[str, Any], mode: str,
         mode=mode,
         references=media_references(segment, mode, ordered_segments, scene_map or {}, artifacts),
         style=style,
-        facts=authority_facts(segment, artifacts.get("character_design")),
+        facts=authority_facts(segment, artifacts.get("character_design"), mode=mode),
         grounding_model=grounding_model,
     )
     return sha_of(payload), dimension_hashes(payload)

@@ -83,8 +83,7 @@ class OpenHarnessStoryboardAgent(AgentInterface):
             if not name:
                 continue
             kind_label = "场景" if kind == "setting" else "人物"
-            desc = str(asset.get("description") or "").strip()
-            h3_desc = str(asset.get("h3_description") or "").strip()
+            # 角色/场景的外观描述只作用于角色阶段生成图片，不注入改写；仅保留名称与音色
             voice = str(asset.get("voice_description") or "").strip()
 
             visual_desc = ""
@@ -97,8 +96,8 @@ class OpenHarnessStoryboardAgent(AgentInterface):
                 visual_desc = _picture_prefix_strip(raw_desc)
                 if hashes:
                     image_hash = hashes[0]
-            except Exception as exc:  # noqa: BLE001 - grounding 失败回退文本设定，不阻塞
-                logger.warning("[OpenHarnessStoryboard] 素材 grounding 失败回退设定说明: %s", type(exc).__name__)
+            except Exception as exc:  # noqa: BLE001 - grounding 失败不阻塞（不采用角色/场景描述文案）
+                logger.warning("[OpenHarnessStoryboard] 素材 grounding 失败: %s", type(exc).__name__)
 
             entry: Dict[str, Any] = {
                 "index": len(entries) + 1,
@@ -112,15 +111,11 @@ class OpenHarnessStoryboardAgent(AgentInterface):
             }
             entries.append(entry)
 
-            parts = [f"设定：{desc}" if desc else "设定：（未填写）"]
+            parts: List[str] = []
             if visual_desc:
                 parts.append(f"参考图实际画面：{visual_desc}")
-            elif desc:
-                parts.append("参考图实际画面：（视觉描述暂缺，以设定说明为准）")
             else:
-                parts.append("参考图实际画面：（暂无视觉描述）")
-            if h3_desc:
-                parts.append(f"统一外观规范（h3_description）：{h3_desc}")
+                parts.append("参考图实际画面：（暂无视觉描述，外观以参考图为准）")
             if voice:
                 parts.append(f"统一音色（voice_description）：{voice}")
             manifest_lines.append(f"{entry['asset_label']}：{kind_label}·{name}——" + "；".join(parts))

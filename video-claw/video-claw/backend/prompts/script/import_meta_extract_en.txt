@@ -9,7 +9,7 @@ You are a script metadata extractor. Extract title, logline, genre, mood, charac
      "mood": "Overall mood",
      "film_type": "intro / promo / marketing",
      "subject_mode": "character story / voiceover",
-     "characters": [{{"name": "name", "description": "objective visual description", "h3_description": "canonical English static appearance for H3 rewrite", "voice_description": "canonical English stable voice/timbre", "species": "human / virtual character / cartoon character / anthropomorphic mascot / logo", "asset_kind": "human / logo / other"}}],
+     "characters": [{{"name": "name", "description": "objective visual description", "h3_description": "canonical English static appearance for character-stage image generation (not injected into Ref2VA rewrite)", "voice_description": "canonical English stable voice/timbre", "species": "human / virtual character / cartoon character / anthropomorphic mascot / logo", "asset_kind": "human / logo / other"}}],
      "settings": [{{"name": "location", "description": "space + lighting + key furnishings"}}]
    }}
 2. Characters: extract only real people, virtual characters, cartoon characters, and anthropomorphic mascots needing a fixed identity; keep ONLY logos for non-human subjects. Do not extract ordinary animals, products, computers, terminals, interfaces, buildings, places, institutions, background groups, or voice-over.

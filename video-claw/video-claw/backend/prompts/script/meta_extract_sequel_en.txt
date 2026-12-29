@@ -45,7 +45,7 @@ The return JSON format must match exactly:
     {{
       "name": "Full name of the new character",
       "description": "Appearance description, requirements see [DESIGN REQUIREMENTS]",
-      "h3_description": "Canonical English static appearance description reused verbatim across all H3 rewrite segments",
+      "h3_description": "Canonical English static appearance description for character-stage image generation (not injected into Ref2VA rewrite prompts)",
       "voice_description": "Canonical English stable voice/timbre description reused across dialogue segments; may be empty for a logo",
       "role": "one of main/supporting/minor",
       "species": "human / virtual character / cartoon character / anthropomorphic mascot / logo",

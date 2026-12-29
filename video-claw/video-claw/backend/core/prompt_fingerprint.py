@@ -1,7 +1,8 @@
 """H3 输入指纹（Q1 前置数据）。
 
 指纹覆盖“当次改写的语义输入”：镜头正文、有效时长、模式、有序参考集、风格、
-人物/场景权威事实。算法为归一化 JSON（键排序、紧凑分隔、UTF-8）后 SHA-256。
+人物/场景引用（名称与音色；Ref2VA 不含外观/环境描述，基础模式保留 description）。
+算法为归一化 JSON（键排序、紧凑分隔、UTF-8）后 SHA-256。
 
 约束：
 - 不纳入时间戳、临时 job id；
@@ -14,7 +15,7 @@ import hashlib
 import json
 from typing import Any, Dict, Iterable, List, Sequence, Tuple
 
-_FACT_FIELDS = ("kind", "id", "name", "description", "species", "location")
+_FACT_FIELDS = ("kind", "id", "name", "description", "voice_description", "species", "location")
 
 
 def media_ref(value: Any) -> str:

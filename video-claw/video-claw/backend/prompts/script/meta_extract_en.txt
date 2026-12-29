@@ -36,7 +36,7 @@ Please extract the following information from the [Script Input], specifically f
 6. **H3 consistency character card**: For every character needing a fixed identity, also produce:
    - `h3_description`: 1-3 English sentences of static appearance covering age impression, gender, facial features, hairstyle, body type, fixed clothing and palette; no actions, expressions, or camera language; default to Chinese/East Asian when nationality is unspecified.
    - `voice_description`: stable English voice/timbre and delivery covering age impression, gender, pitch, timbre, pace, and accent base; no current emotion or dialogue content; may be empty for a logo.
-   - Each character has exactly one appearance and one voice description reused across all segments; do not reinvent them per segment.
+   - Each character has exactly one appearance and one voice description, used for character-stage image generation and base-mode (non-Ref2VA) rewrites; Ref2VA rewrites do not inject appearance descriptions, and nothing may be reinvented per segment.
 
 ---
 
@@ -52,7 +52,7 @@ Please extract the following information from the [Script Input], specifically f
     {{
       "name": "Full name of protagonist/major supporting character",
       "description": "Appearance description, see [Design Requirements]",
-      "h3_description": "Canonical English static appearance description reused verbatim across all H3 rewrite segments",
+      "h3_description": "Canonical English static appearance description for character-stage image generation (not injected into Ref2VA rewrite prompts)",
       "voice_description": "Canonical English stable voice/timbre description reused across dialogue segments; may be empty for a logo",
       "species": "human / virtual character / cartoon character / anthropomorphic mascot / logo",
       "asset_kind": "human / logo / other",

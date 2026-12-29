@@ -656,13 +656,21 @@ class PromptRewriteAgent(AgentInterface):
         return _shared_setting_description(location, settings)
 
     @staticmethod
-    def _authoritative_context(segment: Dict[str, Any], character_artifact: Optional[Dict]) -> str:
-        """提取该分镜命中的角色外观描述与场景设定（五级优先级第 1 级）。"""
+    def _authoritative_context(segment: Dict[str, Any], character_artifact: Optional[Dict],
+                               mode: str = "Ref2VA") -> str:
+        """提取该分镜命中的角色/场景权威信息（五级优先级第 1 级）。
+
+        - Ref2VA（有参考图集）：外观/环境描述只作用于角色阶段生成图片，不注入改写；
+          仅输出名称引用与 voice_description，外观一律以参考图实际画面为准。
+        - 基础模式（T2VA/I2VA/FL2VA/L2VA）：无参考图集时保留 h3_description /
+          原始设定（补充）/ 场景描述作为外观依据。
+        """
         artifact = character_artifact if isinstance(character_artifact, dict) else {}
         characters = artifact.get("characters", [])
         characters = characters if isinstance(characters, list) else []
         settings = artifact.get("settings", [])
         settings = settings if isinstance(settings, list) else []
+        is_ref2va = str(mode or "").strip() == "Ref2VA"
         lines: List[str] = []
         for name in segment.get("characters", []):
             entry = next(
@@ -670,9 +678,15 @@ class PromptRewriteAgent(AgentInterface):
                  and str(c.get("name") or c.get("id") or "").strip() == name),
                 None,
             )
-            desc = str(entry.get("description") or "").strip() if entry else ""
-            h3_desc = str((entry or {}).get("h3_description") or desc).strip()
             voice = str((entry or {}).get("voice_description") or "").strip()
+            if is_ref2va:
+                if voice:
+                    lines.append(f"- 角色：{name}（音色：{voice}）")
+                else:
+                    lines.append(f"- 角色：{name}（音色：全片保持同一自然音色，不随片段变化）")
+                continue
+            desc = str((entry or {}).get("description") or "").strip()
+            h3_desc = str((entry or {}).get("h3_description") or desc).strip()
             if h3_desc:
                 line = f"- {name}：{h3_desc}"
                 if desc and desc != h3_desc:
@@ -686,10 +700,21 @@ class PromptRewriteAgent(AgentInterface):
                 lines.append(f"- {name}")
         location = str(segment.get("location") or "").strip()
         if location:
-            scene_desc = PromptRewriteAgent._setting_description(location, settings)
-            lines.append(f"- 场景：{location}：{scene_desc}" if scene_desc else f"- 场景：{location}")
+            setting = PromptRewriteAgent._setting_entry(location, settings)
+            scene_name = str((setting or {}).get("name") or location).strip()
+            if is_ref2va:
+                lines.append(f"- 场景：{scene_name}")
+            else:
+                scene_desc = PromptRewriteAgent._setting_description(location, settings)
+                lines.append(f"- 场景：{scene_name}：{scene_desc}" if scene_desc else f"- 场景：{scene_name}")
         if not lines:
             return ""
+        if is_ref2va:
+            return (
+                "【权威事实·角色与场景引用（外观一律以参考图实际画面为准；不提供外观/环境描述）】\n"
+                + "\n".join(lines)
+                + "\n"
+            )
         return "【权威事实·角色与场景设定（最高优先级，冲突时以此为准）】\n" + "\n".join(lines) + "\n"
 
     # ─── VLM grounding（C：独立开关 + hash 缓存 + 正交回退） ───
@@ -777,9 +802,10 @@ class PromptRewriteAgent(AgentInterface):
         return images
 
     @staticmethod
-    def _authority_facts(segment: Dict[str, Any], character_artifact: Optional[Dict]) -> List[Dict[str, Any]]:
+    def _authority_facts(segment: Dict[str, Any], character_artifact: Optional[Dict],
+                         mode: str = "Ref2VA") -> List[Dict[str, Any]]:
         """本分镜的权威事实（**与 `_authoritative_context` 同一匹配**，保证指纹与提示词一致）。"""
-        return _shared_authority_facts(segment, character_artifact)
+        return _shared_authority_facts(segment, character_artifact, mode=mode)
 
     def _input_fingerprint_parts(self, segment: Dict[str, Any], mode: str,
                                  ordered: List[Dict[str, Any]], scene_map: Dict[str, Dict],
@@ -1216,7 +1242,7 @@ class PromptRewriteAgent(AgentInterface):
             )
 
             sections = self._render_sections(
-                authoritative=self._authoritative_context(segment, character_artifact),
+                authoritative=self._authoritative_context(segment, character_artifact, mode),
                 shot_content=segment["shot_content"],
                 user_section=(user_sections or {}).get(segment["id"], ""),
                 continuity_summaries=continuity_summaries,

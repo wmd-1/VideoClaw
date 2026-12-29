@@ -394,6 +394,13 @@ def test_input_manifest_only_selected_and_grounding_cached(selected_char_art, tm
     assert "<Asset 2>" in manifest_text1 and "<Asset 3>" in manifest_text1
     assert "客观视觉描述-j.png" in manifest_text1
     assert "雨夜天桥" in locs1  # 剧本场景名进入允许集合
+    # 角色/场景描述不进入改写素材清单：仅保留名称、实际画面 grounding 与音色
+    assert "设定：" not in manifest_text1
+    assert "统一外观规范" not in manifest_text1
+    assert "红裙女性" not in manifest_text1
+    assert "25-year-old woman in a red dress" not in manifest_text1
+    assert "soft female voice" in manifest_text1
+    assert "参考图实际画面：客观视觉描述-" in manifest_text1
 
 
 # ─────────────────────── 4.4 OpenHarnessStoryboardAgent.process ───────────────────────
